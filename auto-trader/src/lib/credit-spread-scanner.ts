@@ -439,11 +439,13 @@ async function executeCreditSpread(ticket: CreditSpreadTicket): Promise<void> {
       const result = await placeVerticalSpreadOrder({
         symbol: ticket.ticker,
         right: ticket.direction === 'BULL_PUT' ? 'P' : 'C',
-        sellStrike: ticket.sellStrike,
-        buyStrike: ticket.buyStrike,
+        shortStrike: ticket.sellStrike,
+        longStrike: ticket.buyStrike,
         expiry: ticket.expiry,
         contracts: ticket.contracts,
-        limitPrice: ticket.netCredit,
+        intent: 'open',
+        // Negative: a credit spread pays us to put it on.
+        netPrice: -ticket.netCredit,
         account: getDefaultAccount() ?? undefined,
       });
       ibOrderId = result.orderId;
@@ -933,12 +935,13 @@ export async function manageCreditSpreadPositions(): Promise<void> {
             const closeResult = await placeVerticalSpreadOrder({
               symbol: pos.ticker,
               right: spreadRight,
-              sellStrike: pos.spread_short_strike,
-              buyStrike: pos.spread_long_strike,
+              shortStrike: pos.spread_short_strike,
+              longStrike: pos.spread_long_strike,
               expiry: spreadExpiry,
               contracts: contracts,
-              limitPrice: closeLimit,
-              action: 'BUY',
+              intent: 'close',
+              // Positive: buying back a credit spread costs us money.
+              netPrice: closeLimit,
               account: getDefaultAccount() ?? undefined,
             });
             ibCloseOrderId = closeResult.orderId;
