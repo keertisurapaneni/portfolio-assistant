@@ -70,6 +70,8 @@ const BEAR_PUT_WATCHLIST = [
 // ── Constants ─────────────────────────────────────────────────────────────────
 const TARGET_DTE = 45;           // target 30–60 DTE, 45 is sweet spot
 const MAX_BEAR_PUT_POSITIONS = 3;
+/** Auto-executed bear put entries are OFF unless explicitly enabled (see runBearPutScan). */
+const BEAR_PUT_AUTO_ENTRY_ENABLED = process.env.BEAR_PUT_AUTO_ENTRY === 'on';
 const MAX_DEBIT_DOLLARS = 800;   // max $800 debit per 1-contract spread
 const MAX_DEBIT_PCT_OF_WIDTH = 0.65; // don't pay more than 65% of spread width
 const RSI_PERIOD = 14;
@@ -367,6 +369,25 @@ export async function runBearPutScan(autoExecute = false): Promise<void> {
   console.log(`[Bear Put Scanner] ${candidates.length} candidates, ${topCandidates.length} will execute`);
 
   if (!autoExecute || topCandidates.length === 0) return;
+
+  // Explicit pause on AUTO-EXECUTED entries (Nov 30 2026). Until PR #506 the geometry gate in
+  // placeVerticalSpreadOrder rejected every bear put order, so this scanner has never placed a
+  // trade. #506 lifted that gate and rewrote the leg/sign logic, and nothing has exercised it
+  // against IB yet — so do not place unattended orders until a human verifies one (e.g. an
+  // unfillable-limit probe). Scanning and candidate logging still run. Re-enable with
+  // BEAR_PUT_AUTO_ENTRY=on.
+  if (!BEAR_PUT_AUTO_ENTRY_ENABLED) {
+    console.log(`[Bear Put Scanner] Auto-entry PAUSED (new order path unverified against IB) — ${topCandidates.length} candidate(s) NOT placed: ${topCandidates.map(t => t.ticker).join(', ')}`);
+    await createAutoTradeEvent({
+      ticker: 'SYSTEM',
+      mode: 'CREDIT_SPREAD',
+      event_type: 'info',
+      action: 'skipped',
+      message: `Bear Put auto-entry paused — ${topCandidates.length} candidate(s) not placed: ${topCandidates.map(t => `${t.ticker} ${t.longStrike}/${t.shortStrike}`).join(', ')}`,
+      metadata: { reason: 'bear_put_auto_entry_paused', candidates: topCandidates.map(t => t.ticker) },
+    }).catch(() => {});
+    return;
+  }
 
   // Execute top candidates
   for (const ticket of topCandidates) {
