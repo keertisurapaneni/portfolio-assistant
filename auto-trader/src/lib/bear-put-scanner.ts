@@ -391,12 +391,13 @@ export async function runBearPutScan(autoExecute = false): Promise<void> {
       const orderResult = await placeVerticalSpreadOrder({
         symbol: ticket.ticker,
         right: 'P',
-        sellStrike: ticket.shortStrike,  // the lower put we're SELLING
-        buyStrike: ticket.longStrike,    // the higher put we're BUYING
+        shortStrike: ticket.shortStrike,  // the lower put
+        longStrike: ticket.longStrike,    // the higher put
         expiry: ticket.expiry,
         contracts: ticket.contracts,
-        limitPrice,
-        action: 'BUY',  // net debit — we're buying the spread
+        intent: 'open',
+        // Positive: a bear put spread costs us a debit to put on.
+        netPrice: limitPrice,
         account: getDefaultAccount() ?? undefined,
       });
 
@@ -606,12 +607,13 @@ export async function manageBearPutPositions(): Promise<void> {
           const closeResult = await placeVerticalSpreadOrder({
             symbol: pos.ticker,
             right: 'P',
-            sellStrike: longStrike,    // sell back the higher put we own
-            buyStrike: shortStrike,    // buy back the lower put we're short
+            shortStrike,
+            longStrike,
             expiry: pos.option_expiry.replace(/-/g, ''),
             contracts,
-            limitPrice: closeLimit,
-            action: 'SELL', // net credit — we're selling the spread back
+            intent: 'close',
+            // Negative: unwinding a debit spread returns money to us.
+            netPrice: -closeLimit,
             account: getDefaultAccount() ?? undefined,
           });
           ibCloseOrderId = closeResult.orderId;

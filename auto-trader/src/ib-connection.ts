@@ -15,6 +15,7 @@ import type { ScannerSubscription } from '@stoqey/ib';
 export { LocationCode } from '@stoqey/ib';
 import { insertIbFill, updateIbFillCommission, getTodayFillPrices, getFillPriceByOrderId, getOpenOrderIdToSymbol, saveConfigPartial, createAutoTradeEvent } from './lib/supabase.js';
 import type { AccountType } from '../../shared/trade-types.js';
+import { planVertical } from './lib/vertical-geometry.js';
 
 // ── Constants ────────────────────────────────────────────
 
@@ -127,16 +128,45 @@ export interface OptionsOrderResult {
   timedOut?: boolean;
 }
 
+/**
+ * A vertical spread, described by what we end up holding rather than by leg order.
+ *
+ * The previous shape took `sellStrike`/`buyStrike` plus an optional `action`, and
+ * that cost real money (PLTR 175/130, Aug 20 2026). IB multiplies a BAG's parent
+ * action into every leg: parent BUY executes the legs as written, parent SELL
+ * reverses all of them. `action` was optional and defaulted to SELL, so the one
+ * call site that omitted it had its legs silently flipped — a bull put credit
+ * spread was submitted, and a bear put debit spread was filled.
+ *
+ * So direction is no longer carried by the parent action. The legs are built to
+ * say exactly what we want, the parent is always BUY, and `netPrice` is signed
+ * from our side of the trade. There is no second place for a sign to hide.
+ */
 export interface VerticalSpreadOrderParams {
   symbol: string;
   right: 'P' | 'C';
-  sellStrike: number;
-  buyStrike: number;
+  /** The strike we are short while the spread is open. */
+  shortStrike: number;
+  /** The strike we are long while the spread is open. */
+  longStrike: number;
   expiry: string;
   contracts: number;
-  limitPrice: number;
+  /**
+   * `open` sells the short strike and buys the long strike.
+   * `close` does the reverse, unwinding exactly that position.
+   */
+  intent: 'open' | 'close';
+  /**
+   * Net price for the whole combo, signed from our perspective:
+   * positive = we pay a debit, negative = we receive a credit.
+   *
+   * Passed to IB unaltered. IB's convention for a BUY combo is that lmtPrice is
+   * what the buyer pays, so a negative value means the buyer is paid — which is
+   * precisely a credit. Keeping the parent action fixed at BUY is what makes
+   * that convention unambiguous.
+   */
+  netPrice: number;
   account?: string;
-  action?: 'BUY' | 'SELL';
 }
 
 export interface VerticalSpreadOrderResult {
@@ -1257,15 +1287,25 @@ export class IBConnection {
       throw new Error(`${this.tag} Not connected to IB Gateway`);
     }
 
-    const { symbol, right, sellStrike, buyStrike, expiry, contracts, account } = params;
+    const { symbol, right, shortStrike, longStrike, expiry, contracts, intent, account } = params;
 
-    // Geometry hard-gate (Jul 20 postmortem): inverted strikes → debit/assignment orphans.
-    // Bull put credit: sell higher put, buy lower put. Bear call credit: sell lower call, buy higher.
-    if (right === 'P' && !(sellStrike > buyStrike)) {
-      throw new Error(`Invalid BULL_PUT geometry: sellStrike ${sellStrike} must be > buyStrike ${buyStrike}`);
-    }
-    if (right === 'C' && !(sellStrike < buyStrike)) {
-      throw new Error(`Invalid BEAR_CALL geometry: sellStrike ${sellStrike} must be < buyStrike ${buyStrike}`);
+    // The old gate demanded sellStrike > buyStrike for every put, which is bull
+    // put geometry. A bear put debit spread is the other way round and equally
+    // valid, so that gate rejected every order the bear put scanner placed.
+    // What is actually invariant is geometry agreeing with the sign of the price.
+    const { sellStrike, buyStrike, expectDebit } = planVertical({
+      right,
+      shortStrike,
+      longStrike,
+      intent,
+    });
+
+    if (expectDebit !== params.netPrice > 0) {
+      throw new Error(
+        `Sign/geometry mismatch for ${symbol} ${shortStrike}/${longStrike}${right} ${intent}: ` +
+          `geometry implies a ${expectDebit ? 'debit' : 'credit'} but netPrice is ${params.netPrice}. ` +
+          `Refusing — this is the shape of the Aug 2026 inversion.`,
+      );
     }
 
     // Resolve conIds SEQUENTIALLY (not in Promise.all) to eliminate any possible
@@ -1297,8 +1337,9 @@ export class IBConnection {
     }
     console.log(`${this.tag} Resolved conIds: ${symbol} sell-leg (${sellStrike}${right})=conId${sellConId} buy-leg (${buyStrike}${right})=conId${buyConId} expiry=${sellResult.resolvedExpiry}`);
 
-    const tick = params.limitPrice >= 3.0 ? 0.05 : 0.01;
-    const limitPrice = Math.round(params.limitPrice / tick) * tick;
+    // Rounded on magnitude so a credit does not round the wrong way across zero.
+    const tick = Math.abs(params.netPrice) >= 3.0 ? 0.05 : 0.01;
+    const limitPrice = Math.round(params.netPrice / tick) * tick;
 
     const contract: Contract = {
       symbol: symbol.toUpperCase(),
@@ -1313,18 +1354,16 @@ export class IBConnection {
 
     const orderId = this.getNextOrderId();
 
-    const spreadAction = params.action === 'BUY' ? OrderAction.BUY : OrderAction.SELL;
-    const spreadActionLabel = params.action === 'BUY' ? 'BUY' : 'SELL';
-    const creditDebitLabel = params.action === 'BUY' ? 'net debit' : 'net credit';
-
-    // IB BAG combo convention: lmtPrice is the NET PRICE from the buyer's perspective.
-    // BUY combo (debit) → positive lmtPrice (buyer pays)
-    // SELL combo (credit) → NEGATIVE lmtPrice (buyer receives, i.e. seller collects credit)
-    // Sending a positive lmtPrice on a SELL order causes IB to silently zero it → Limit 0.00 → immediate cancel.
-    const ibLmtPrice = spreadAction === OrderAction.SELL ? -limitPrice : limitPrice;
+    // Always BUY. The legs above already say what we want, and a parent SELL
+    // would reverse every one of them — which is exactly how the PLTR spread
+    // came out backwards. lmtPrice therefore needs no adjustment: for a BUY
+    // combo IB reads it as what the buyer pays, and `netPrice` is already
+    // signed that way.
+    const ibLmtPrice = limitPrice;
+    const creditDebitLabel = limitPrice > 0 ? 'net debit' : 'net credit';
 
     const order: Order = {
-      action: spreadAction,
+      action: OrderAction.BUY,
       orderType: OrderType.LMT,
       totalQuantity: contracts,
       lmtPrice: ibLmtPrice,
@@ -1338,7 +1377,8 @@ export class IBConnection {
 
     try {
       this.ib.placeOrder(orderId, contract, order);
-      console.log(`${this.tag} Credit spread placed: ${spreadActionLabel} ${contracts}x ${symbol} ${sellStrike}/${buyStrike}${right} ${expiry} @ $${limitPrice} ${creditDebitLabel} (IB lmtPrice=${ibLmtPrice}, orderId=${orderId})`);
+      // Logged as the legs, not as an action, so the journal says what was sent.
+      console.log(`${this.tag} Vertical ${intent}: ${contracts}x ${symbol} ${expiry}${right} SELL ${sellStrike} / BUY ${buyStrike} @ $${Math.abs(limitPrice).toFixed(2)} ${creditDebitLabel} (IB lmtPrice=${ibLmtPrice}, orderId=${orderId})`);
       return { orderId };
     } catch (err) {
       throw err;
