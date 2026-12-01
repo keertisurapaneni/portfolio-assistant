@@ -17,6 +17,7 @@
 import { findSpreadStrikes, getOptionGreeksForContract, type SpreadStrikeResult } from './options-chain.js';
 import { getSupabase, createAutoTradeEvent } from './supabase.js';
 import { recordTradeClose } from './trade-closer.js';
+import { finalizeSpreadClose } from './spread-close-finalizer.js';
 import { ACTIVE_STATUSES } from '../../../shared/trade-status-sets.js';
 import { fetchDailyBars, fetchQuote, sma as calcSma } from './yahoo-finance.js';
 import { isConnected, placeVerticalSpreadOrder, getDefaultAccount, cancelOrder } from '../ib-connection.js';
@@ -633,7 +634,11 @@ export async function manageCreditSpreadPositions(): Promise<void> {
           .limit(1);
 
         if (closeFills?.length) {
-          console.log(`[Credit Spread Manager] ${pos.ticker}: close order #${closeOrderId} has fills — waiting for trigger to finalize status`);
+          // The DB trigger does NOT finalize spread closes (combo fills carry realized_pnl=null),
+          // so finalize here from the actual leg fills once both legs are complete.
+          const outcome = await finalizeSpreadClose(pos);
+          if (outcome === 'finalized') continue;
+          console.log(`[Credit Spread Manager] ${pos.ticker}: close order #${closeOrderId} has fills (${outcome}) — waiting for remaining legs`);
           continue;
         }
 
@@ -664,7 +669,7 @@ export async function manageCreditSpreadPositions(): Promise<void> {
             console.warn(`[Credit Spread Manager] ${pos.ticker}: cancel stale close #${closeOrderId} failed — ${cancelErr instanceof Error ? cancelErr.message : cancelErr}`);
           }
         }
-        await sb.from('paper_trades').update({ ib_close_order_id: null }).eq('id', pos.id);
+        await sb.from('paper_trades').update({ ib_close_order_id: null, close_reason: null }).eq('id', pos.id);
         pos.ib_close_order_id = null;
         const reason = expired ? 'past_expiry' : nearExpiry ? 'near_expiry' : 'aged_out';
         console.warn(`[Credit Spread Manager] ${pos.ticker}: cleared stale ib_close_order_id #${closeOrderId} (${reason}, age=${(ageMs / 3_600_000).toFixed(1)}h, dte=${dte}) — resuming management`);
@@ -951,6 +956,8 @@ export async function manageCreditSpreadPositions(): Promise<void> {
             // Without this, fills arriving before the recordTradeClose write create ghost records.
             await getSupabase().from('paper_trades').update({
               ib_close_order_id: String(ibCloseOrderId),
+              // Intended reason, kept so finalizeSpreadClose() can record why it closed.
+              close_reason: closeReason,
             }).eq('id', pos.id);
           } catch (ibErr) {
             console.warn(`[Credit Spread Manager] IB buy-to-close FAILED for ${pos.ticker}: ${ibErr instanceof Error ? ibErr.message : ibErr}`);

@@ -34,6 +34,7 @@
 import { findSpreadStrikes, getOptionGreeksForContract } from './options-chain.js';
 import { getSupabase, createAutoTradeEvent } from './supabase.js';
 import { recordTradeClose } from './trade-closer.js';
+import { finalizeSpreadClose, resolveEntryCash } from './spread-close-finalizer.js';
 import { fetchDailyBars, fetchQuote } from './yahoo-finance.js';
 import { isConnected, placeVerticalSpreadOrder, getDefaultAccount } from '../ib-connection.js';
 import { finnhubFetch, FINNHUB_KEY } from './finnhub.js';
@@ -499,13 +500,40 @@ export async function manageBearPutPositions(): Promise<void> {
 
   for (const pos of positions) {
     try {
-      // Skip if close order is already in-flight
+      // Close order in flight: the DB trigger never finalizes spread closes (combo fills have
+      // realized_pnl=null), so finalize here from the actual leg fills once both legs are complete.
+      // Stale/unfilled close orders are cancelled + cleared by manageCreditSpreadPositions, which also
+      // iterates BEAR_PUT rows before its BEAR_PUT skip.
       if (pos.ib_close_order_id) {
-        console.log(`[Bear Put Manager] ${pos.ticker}: close order #${pos.ib_close_order_id} in-flight — waiting for fill confirmation`);
+        const outcome = await finalizeSpreadClose(pos);
+        if (outcome === 'finalized') continue;
+        console.log(`[Bear Put Manager] ${pos.ticker}: close order #${pos.ib_close_order_id} in-flight (${outcome}) — waiting for fill confirmation`);
         continue;
       }
 
-      const debitPaid = (pos.fill_price ?? pos.spread_net_credit ?? pos.entry_price ?? 0) as number;
+      // NEVER use paper_trades.fill_price here: for combo orders the trigger stores a single LEG's
+      // price (whichever fill arrived last), not the spread's net debit. Derive the net from the
+      // entry order's leg fills; fall back to the stored estimate (spread_net_credit).
+      const entry = await resolveEntryCash(pos);
+      if (entry.cash > 0.05) {
+        // A bear put is a debit spread. A net CREDIT means the legs filled inverted — do not manage
+        // it as a bear put (stop/target math would be nonsense). Same guard as the credit manager.
+        console.error(`[Bear Put Manager] ${pos.ticker}: entry filled as net CREDIT $${entry.cash.toFixed(2)}/sh — inverted legs, skipping auto-management`);
+        if ((pos.notes as string | null)?.startsWith('BEAR_PUT_INVERTED_HOLD')) continue; // already alerted
+        await sb.from('paper_trades').update({
+          notes: `BEAR_PUT_INVERTED_HOLD | entry filled as net credit $${entry.cash.toFixed(2)}/sh (order #${pos.ib_order_id}) — auto-management skipped | ${pos.notes ?? ''}`,
+        }).eq('id', pos.id);
+        await createAutoTradeEvent({
+          ticker: pos.ticker,
+          mode: 'CREDIT_SPREAD',
+          event_type: 'error',
+          action: 'failed',
+          message: `[Bear Put] ⚠️ CRITICAL: ${pos.ticker} ${pos.spread_long_strike}/${pos.spread_short_strike} filled as a net CREDIT $${entry.cash.toFixed(2)}/sh (inverted legs, order #${pos.ib_order_id}) — auto-management skipped, check IB`,
+          metadata: { reconcile_type: 'inverted_spread_credit', entryCash: entry.cash, ibOrderId: pos.ib_order_id },
+        }).catch(() => {});
+        continue;
+      }
+      const debitPaid = Math.abs(entry.cash);
       const contracts = (pos.option_contracts ?? pos.quantity ?? 1) as number;
       const longStrike = pos.spread_long_strike as number;
       const shortStrike = pos.spread_short_strike as number;
@@ -643,6 +671,8 @@ export async function manageBearPutPositions(): Promise<void> {
           // Pre-stamp ib_close_order_id so trigger can match fill events
           await sb.from('paper_trades').update({
             ib_close_order_id: String(ibCloseOrderId),
+            // Intended reason, kept so finalizeSpreadClose() can record why it closed.
+            close_reason: closeReason,
           }).eq('id', pos.id);
         } catch (ibErr) {
           console.warn(`[Bear Put Manager] IB sell-to-close FAILED for ${pos.ticker}: ${ibErr instanceof Error ? ibErr.message : ibErr}`);
