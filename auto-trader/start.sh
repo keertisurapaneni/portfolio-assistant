@@ -111,9 +111,36 @@ ib_gateway_running() {
 
   cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
   echo "$cmd" | grep -qi "java" || return 1
-  echo "$cmd" | grep -Eqi "ibgateway|jts|tws" || return 1
+  # A Gateway started by IBC has jts/ibgateway/tws in its command line; one launched from the app
+  # (Applications/IB Gateway 10.x/IB Gateway 10.x-1.app/.../JavaApplicationStub) only has "IB Gateway"
+  # (with a space). Missing that match made this script think NO Gateway was running, so it skipped
+  # the stop step and launched a SECOND Gateway next to it — two sessions fighting over one paper
+  # login ("Existing session detected", code 10197 "competing live session", code 200 lookups) — Dec 1 2026.
+  echo "$cmd" | grep -Eqi "ibgateway|ib gateway|jts|tws" || return 1
 
   return 0
+}
+
+# Stop the Gateway listening on $IB_GATEWAY_PORT and WAIT for it to exit. SIGTERM lets the Gateway log
+# out of IB cleanly (its own "Shutdown progress" took ~12s in the IBC logs); a fixed 5s before SIGKILL
+# cut that short, leaving the old session alive on IB's side and tripping "Existing session detected"
+# on the relaunch. Escalate to SIGKILL only after the grace period.
+stop_ib_gateway() {
+  local pid="$1" waited=0 grace="${IB_GATEWAY_STOP_GRACE_SECONDS:-45}"
+  kill -TERM "$pid" 2>/dev/null || true
+  while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt "$grace" ]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    echo -e "${YELLOW}⚠️  Gateway (PID $pid) still running after ${grace}s — force killing${NC}"
+    kill -KILL "$pid" 2>/dev/null || true
+    sleep 2
+  else
+    echo "   Gateway exited cleanly after ${waited}s"
+  fi
+  # Give IB's servers a moment to release the old session before a new login.
+  sleep 5
 }
 
 if [ -f "$IBC_GATEWAY_SCRIPT" ]; then
@@ -126,11 +153,7 @@ if [ -f "$IBC_GATEWAY_SCRIPT" ]; then
     echo -e "${YELLOW}⚠️  Existing IB Gateway found — stopping it for a clean restart...${NC}"
     gw_pid="$(lsof -tiTCP:"$IB_GATEWAY_PORT" -sTCP:LISTEN 2>/dev/null | head -n 1)"
     if [ -n "$gw_pid" ]; then
-      kill -TERM "$gw_pid" 2>/dev/null || true
-      sleep 5
-      # Force-kill if still running
-      kill -KILL "$gw_pid" 2>/dev/null || true
-      sleep 2
+      stop_ib_gateway "$gw_pid"
     fi
     echo -e "   Stopped old IB Gateway (PID $gw_pid)"
   fi
