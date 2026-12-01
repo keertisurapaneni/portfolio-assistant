@@ -69,10 +69,46 @@ IB, cancel (no fill, no position).
    (premium goes to stock basis). The Sep 3 AMAT "+$123 vs IB +$6,169" is the stock/cover leg of the inverted
    AMAT spread; spread row (7,325) + cover (123) = IB total (7,448) per the Nov 17 patch — attribution split
    differs, total agrees.
-3. **Real, unfixed:** `manageBearPutPositions` selects `FILLED/PARTIAL` but `bear-put-scanner.ts` inserts
-   `SUBMITTED` and has no `FILLED` transition — a filled spread would get no profit target / stop / DTE backstop.
-   Latent (that path has never run). Must be fixed before bear-put auto-entry is re-enabled.
+3. ~~`manageBearPutPositions` never sees `SUBMITTED` rows~~ **[corrected Dec 1 — that claim was wrong]** The
+   deployed `sync_ib_fill_to_paper_trades` trigger promotes `SUBMITTED → FILLED` on the entry fill (section 1).
+   The real gaps were different — see "Dec 1: spread fill/close bookkeeping" below.
 4. **Real, unfixed:** `purgeStaleCreditSpreadOrders` marks `SUBMITTED` credit rows older than 48h
    `CANCELLED/stale_unfilled_gtc` with no check that the order filled, and no `BEAR_PUT` exclusion — same family
    as the startup-reconcile bug fixed-by-hand on Nov 18 (ADI/SNOW/NFLX rows falsely `CANCELLED`).
 5. **Real, unfixed:** no assignment handler — assigned stock falls through to `LONG_TERM` + stop (AMAT).
+
+## Dec 1: IB probe result (paper account DUP876374, SPY Dec-18 puts, clientId 97)
+Gateway had to be restarted first (every `reqContractDetails` returned code 200 — even AAPL — until it was
+relaunched). Then, with the shipped `placeVerticalSpreadOrder`:
+
+| Order | IB what-if | Reading |
+|---|---|---|
+| NEW credit (parent BUY, SELL 715P / BUY 705P, −3.00) | init/maint margin **+$1,000**, equity +127 | credit spread (max loss = 10-wide × 100) |
+| NEW bear put (parent BUY, SELL 685P / BUY 695P, +3.00) | margin 0, equity −303.05 | debit spread |
+| CONTROL = old behaviour (parent SELL, same legs as credit, −3.00) | margin 0, equity −303.05 | **debit** — the inversion, reproduced directly |
+
+Two real unfillable GTC orders (credit −9.95, bear +0.01) were read back from IB with parent BUY and the intended
+legs, then cancelled; no fills, no residual orders/positions. Margin is the discriminating number; the equity
+figure for debits is limit price + fee and tells nothing extra. **Not yet seen: a real fill of the new path** —
+check the first live fill's two legs against IB.
+
+## Dec 1: spread fill/close bookkeeping (validated against the deployed trigger)
+Deployed `sync_ib_fill_to_paper_trades` (read from the live DB) = the Jul 1 version. Consequences for combo orders
+(IB reports one `ib_fills` row per leg, `realized_pnl = null`):
+1. **Entry:** section (1) writes `fill_price = NEW.fill_price` for each leg, so `paper_trades.fill_price` ends up as
+   whichever leg arrived last (PLTR 10.95, STX 25.6) — never the net. `manageBearPutPositions` priced its
+   +75% target / −50% stop off that number. Credit manager used `spread_net_credit` (an estimate), unaffected.
+2. **Close:** the Jun 10 credit-spread close block was replaced by the Jun 16 / Jul 1 redefinitions. Section (4)
+   requires `realized_pnl IS NOT NULL`, so a filled spread close is never finalized by the DB. Both managers
+   comment "the trigger will confirm the close" and then `continue` forever once any close fill exists.
+
+Fix (code-side, trigger untouched): `lib/spread-fills.ts` (pure: net cash/share = avg SLD − avg BOT; P&L/share =
+entryCash + closeCash, works for credit and debit), `lib/spread-close-finalizer.ts` (`resolveEntryCash`,
+`finalizeSpreadClose` → `recordTradeClose` with `ib_fill_calculated` once both legs/all contracts have filled).
+Wired into `manageCreditSpreadPositions` and `manageBearPutPositions`; both stamp `close_reason` with the close
+order so the reason survives. Bear-put manager no longer reads `fill_price` and refuses to manage a position that
+filled as a net credit (inverted legs). Real-data check: the new entry net reproduces the true debits (PLTR −10.23,
+STX −103.90, NOW −8.71…) where `fill_price` matched none. Commissions excluded (rule 8).
+
+Still open: `fill_price` on spread rows remains a leg price (display only); `purgeStaleCreditSpreadOrders`;
+no assignment handler; a partially-filled close waits indefinitely (existing behaviour).
