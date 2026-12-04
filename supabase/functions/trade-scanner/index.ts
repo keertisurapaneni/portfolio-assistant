@@ -74,6 +74,9 @@ interface TradeIdea {
   // Wyckoff volume divergence: current volume vs highest-volume bar in last 20 days.
   // < 0.7 on a new-high candle = "Four More Phase" risk (retail FOMO, smart money out).
   volumeVsPriorPeak?: number | null;
+  // Raw Pass 2 confidence before the SPY regime adjustment, and the model that produced it
+  llm_confidence?: number;
+  model?: string;
 }
 
 interface ScanResult {
@@ -131,6 +134,8 @@ interface AIEval {
   atr?: number | null;
   confidence: number;  // 0-10
   reason: string;
+  llmConfidence?: number;
+  model?: string;
 }
 
 // ── Track 1 watchlist: always evaluated for key level setups, every day ──
@@ -684,6 +689,8 @@ const GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash-lite'];
 
 let _geminiKeyIdx = 0;
 let _geminiModelIdx = 0;
+// Model that answered the most recent callGemini/callGroq. Only meaningful for sequential callers (swing Pass 2).
+let _lastModelUsed: string | undefined;
 const _rateLimitedUntil: Map<string, number> = new Map();
 
 // ── Groq fallback ────────────────────────────────────────
@@ -723,6 +730,7 @@ async function callGroq(
   }
 
   const data = await res.json();
+  _lastModelUsed = GROQ_MODEL;
   return data?.choices?.[0]?.message?.content ?? '';
 }
 
@@ -765,6 +773,7 @@ async function callGemini(
         });
         if (res.ok) {
           const data = await res.json();
+          _lastModelUsed = model;
           return data?.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
         }
         lastResponse = res;
@@ -870,7 +879,7 @@ Respond with a JSON array ONLY (no markdown, no backticks):
 Stocks:
 {{STOCK_DATA}}`;
 
-const SWING_SCAN_USER = `Evaluate these stocks for SWING trades (2-10 day holds). For each, decide BUY, SELL, or SKIP.
+const SWING_SCAN_USER = `Evaluate these stocks for SWING trades (2-5 day holds). For each, decide BUY, SELL, or SKIP.
 NOTE: You only have indicators (no candle data). A deeper pass with full candle data validates winners.
 
 ${SWING_TRADE_RULES}
@@ -997,6 +1006,8 @@ function buildIdea(
     market_condition: opts?.marketCondition,
     volumeVs10dAvg: avgVol > 0 ? round(volRatio, 2) : null,
     volumeVsPriorPeak,
+    llm_confidence: eval_.llmConfidence,
+    model: eval_.model,
   };
 }
 
@@ -1037,6 +1048,56 @@ async function writeToDB(
     scanned_at: now,
     expires_at: expires,
   });
+}
+
+/**
+ * Append swing ideas to swing_idea_log (first idea per ticker/side/day wins).
+ * The auto-trader labels each row by replaying its bracket on daily bars, which is the
+ * dataset used to check whether scanner confidence predicts outcomes.
+ */
+async function logSwingIdeas(sb: ReturnType<typeof createClient>, ideas: TradeIdea[]): Promise<void> {
+  if (ideas.length === 0) return;
+  try {
+    const scanDate = new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+    const spy = await fetchChartQuote('SPY').catch(() => null);
+    const spyPrice = spy ? rawVal(spy.regularMarketPrice) : 0;
+    const spySma50 = spy?.fiftyDayAverage != null ? rawVal(spy.fiftyDayAverage) : 0;
+    const spyAbove50 = spyPrice > 0 && spySma50 > 0 ? spyPrice > spySma50 : null;
+    const rows = ideas
+      .filter(i => i.entryPrice && i.stopLoss && i.targetPrice)
+      .map(i => {
+        const risk = Math.abs(i.entryPrice! - i.stopLoss!);
+        return {
+          scan_date: scanDate,
+          ticker: i.ticker,
+          signal: i.signal,
+          source: 'scanner',
+          llm_confidence: i.llm_confidence ?? null,
+          confidence: i.confidence,
+          pass1_confidence: i.pass1_confidence ?? null,
+          model: i.model ?? null,
+          price: i.price,
+          entry_price: i.entryPrice,
+          stop_loss: i.stopLoss,
+          target_price: i.targetPrice,
+          target_price2: i.targetPrice2 ?? null,
+          atr: i.atr ?? null,
+          stop_pct: risk / i.entryPrice! * 100,
+          rr1: risk > 0 ? Math.abs(i.targetPrice! - i.entryPrice!) / risk : null,
+          spy_above_50: spyAbove50,
+          features: {
+            tags: i.tags, change_pct: i.changePercent, volume_vs_10d: i.volumeVs10dAvg ?? null,
+            volume_vs_prior_peak: i.volumeVsPriorPeak ?? null, in_play_score: i.in_play_score ?? null,
+            market_condition: i.market_condition ?? null,
+          },
+        };
+      });
+    if (rows.length === 0) return;
+    const { error } = await sb.from('swing_idea_log').upsert(rows, { onConflict: 'ticker,signal,scan_date', ignoreDuplicates: true });
+    if (error) console.warn(`[Trade Scanner] swing_idea_log write failed: ${error.message}`);
+  } catch (e) {
+    console.warn('[Trade Scanner] swing_idea_log write threw:', e instanceof Error ? e.message : e);
+  }
 }
 
 function isStale(row: DBRow | null): boolean {
@@ -1853,6 +1914,7 @@ async function runPass2(
           .replace('{{SENTIMENT_DATA}}', JSON.stringify(newsForPrompt));
 
         const raw = await callGemini(geminiKeys, systemPrompt, userPrompt, 0.15, 2000);
+        const modelUsed = _lastModelUsed;
         let parsed: Record<string, unknown>;
         try {
           parsed = JSON.parse(cleanJson(raw));
@@ -1890,6 +1952,8 @@ async function runPass2(
           reason: typeof reason === 'string' ? reason : '',
           entryPrice, stopLoss, targetPrice, targetPrice2, riskReward,
           atr: indicators.atr ?? null,
+          llmConfidence: Number(confidence),
+          model: modelUsed,
         } as AIEval;
       } catch (err) {
         console.warn(`[Trade Scanner] ${ticker} Pass 2 failed:`, err instanceof Error ? err.message : String(err));
@@ -2504,6 +2568,7 @@ Deno.serve(async (req) => {
           swingDebugInfo.push(`Pass1→Pass2: ${pass1.map(e => `${e.ticker}:${e.signal}/${e.confidence}`).join(', ') || 'none'}`);
           if (pass1.length > 0) {
             const newIdeas = await runPass2(pass1, quoteMap, 'SWING_TRADE', GEMINI_KEYS, marketContextBlock);
+            await logSwingIdeas(sb, newIdeas);
             swingDebugInfo.push(`Pass2: ${newIdeas.length > 0 ? newIdeas.map(d => `${d.ticker}:${d.signal}/${d.confidence}`).join(', ') : 'all HOLD — no actionable setups in current market'}`);
             // Merge new ideas with existing — don't overwrite earlier picks
             const existingTickers = new Set(swingIdeas.map(d => d.ticker));
