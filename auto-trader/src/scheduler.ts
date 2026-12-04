@@ -90,7 +90,7 @@ import { logClosedTradePerformance } from './lib/tradePerformanceLog.js';
 import { recordTradeClose } from './lib/trade-closer.js';
 import { BreachTracker, isStopBreached, planBackstopClose } from './lib/stop-backstop.js';
 import { fetchDailyBars } from './lib/yahoo-finance.js';
-import { requiredWinProb } from './lib/swing-calibration.js';
+import { requiredWinProb } from '../../shared/swing-calibration.js';
 import { loadSwingCalibration, labelPendingSwingIdeas } from './lib/swing-idea-log.js';
 import { generateSuggestedFinds, discoverDipStocks } from './lib/discovery.js';
 import { fetchRecentDailyCandles, detectCandlePatterns } from './lib/candle-patterns.js';

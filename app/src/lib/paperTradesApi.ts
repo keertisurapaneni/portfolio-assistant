@@ -21,6 +21,7 @@ import {
   EXCLUDED_STATUSES,
   ALL_TERMINAL_STATUSES,
 } from '../../../shared/trade-status-sets.ts';
+import { confBucket, stopBucket, TIGHT_STOP_PCT, type ConfBucket } from '../../../shared/swing-calibration.ts';
 
 // ── Account-aware table resolvers ────────────────────────
 
@@ -551,6 +552,98 @@ export interface SwingTradeValidationReport {
     closeReason: string | null;
     marketCondition: string | null;
   }>;
+  /** Replayed outcomes from swing_idea_log; null when the table can't be read. */
+  confidenceCheck: SwingConfidenceCheck | null;
+}
+
+/** One swing idea replayed on daily bars with its stop, target and max hold (auto-trader/src/lib/swing-idea-log.ts). */
+export interface SwingIdeaOutcome {
+  scanDate: string;
+  ticker: string;
+  signal: 'BUY' | 'SELL';
+  /** 'scanner' = logged live from the Dec 4 2026 prompt onward; 'backfill' = past paper_trades swings. */
+  source: string;
+  confidence: number;
+  stopPct: number;
+  spyAbove50: boolean | null;
+  outcome: 'target' | 'stop' | 'expiry';
+  r: number;
+}
+
+export interface SwingConfidenceCheck {
+  ideas: SwingIdeaOutcome[];
+  /** Logged ideas still inside their hold window. */
+  pending: number;
+}
+
+export interface SwingIdeaBucket {
+  label: string;
+  ideas: number;
+  winRatePct: number;
+  avgR: number;
+  totalR: number;
+}
+
+const SWING_IDEA_WINDOW_DAYS = 180;
+const CONF_BUCKET_LABELS: Record<ConfBucket, string> = { '<=7': 'Conf ≤7', '8': 'Conf 8', '9+': 'Conf 9+' };
+
+function bucketStats(label: string, rows: SwingIdeaOutcome[]): SwingIdeaBucket {
+  const totalR = rows.reduce((s, r) => s + r.r, 0);
+  return {
+    label,
+    ideas: rows.length,
+    winRatePct: rows.length > 0 ? Math.round(100 * rows.filter(r => r.r > 0).length / rows.length) : 0,
+    avgR: rows.length > 0 ? Math.round(100 * totalR / rows.length) / 100 : 0,
+    totalR: Math.round(10 * totalR) / 10,
+  };
+}
+
+/** Same buckets and win rule (R > 0) the trader's calibration uses. */
+export function summarizeSwingIdeas(ideas: SwingIdeaOutcome[]) {
+  const longs = ideas.filter(i => i.signal === 'BUY' && i.spyAbove50 != null);
+  return {
+    byConfidence: (['<=7', '8', '9+'] as ConfBucket[]).map(b =>
+      bucketStats(CONF_BUCKET_LABELS[b], ideas.filter(i => confBucket(i.confidence) === b))),
+    byStop: [
+      bucketStats(`Tight (<${TIGHT_STOP_PCT}%)`, ideas.filter(i => stopBucket(i.stopPct) === 'tight')),
+      bucketStats(`Normal (≥${TIGHT_STOP_PCT}%)`, ideas.filter(i => stopBucket(i.stopPct) === 'normal')),
+    ],
+    longsByRegime: [
+      bucketStats('SPY above 50-day', longs.filter(i => i.spyAbove50)),
+      bucketStats('SPY below 50-day', longs.filter(i => !i.spyAbove50)),
+    ],
+  };
+}
+
+async function getSwingConfidenceCheck(): Promise<SwingConfidenceCheck | null> {
+  const since = new Date(Date.now() - SWING_IDEA_WINDOW_DAYS * 86_400_000).toISOString().slice(0, 10);
+  const [labeledRes, pendingRes] = await Promise.all([
+    supabase
+      .from('swing_idea_log')
+      .select('scan_date, ticker, signal, source, confidence, stop_pct, spy_above_50, outcome, outcome_r')
+      .in('outcome', ['target', 'stop', 'expiry'])
+      .not('confidence', 'is', null)
+      .not('stop_pct', 'is', null)
+      .gte('scan_date', since)
+      .order('scan_date', { ascending: false })
+      .limit(5000),
+    supabase.from('swing_idea_log').select('id', { count: 'exact', head: true }).is('outcome', null),
+  ]);
+  if (labeledRes.error) return null;
+  return {
+    ideas: (labeledRes.data ?? []).map(r => ({
+      scanDate: r.scan_date,
+      ticker: r.ticker,
+      signal: r.signal,
+      source: r.source,
+      confidence: Number(r.confidence),
+      stopPct: Number(r.stop_pct),
+      spyAbove50: r.spy_above_50,
+      outcome: r.outcome,
+      r: Number(r.outcome_r),
+    })),
+    pending: pendingRes.count ?? 0,
+  };
 }
 
 export async function getSwingTradeValidationReport(): Promise<SwingTradeValidationReport> {
@@ -558,9 +651,10 @@ export async function getSwingTradeValidationReport(): Promise<SwingTradeValidat
   twentyOneDaysAgo.setDate(twentyOneDaysAgo.getDate() - 21);
   const fromDate = twentyOneDaysAgo.toISOString().slice(0, 10);
 
-  const [metricsRes, tradesRes] = await Promise.all([
+  const [metricsRes, tradesRes, confidenceCheck] = await Promise.all([
     supabase.from('swing_trade_metrics').select('*').gte('date', fromDate).order('date', { ascending: false }),
     supabase.from('paper_trades').select('*').eq('mode', 'SWING_TRADE').order('opened_at', { ascending: false }).limit(100),
+    getSwingConfidenceCheck().catch(() => null),
   ]);
 
   const metrics = (metricsRes.data ?? []) as Array<{
@@ -673,6 +767,7 @@ export async function getSwingTradeValidationReport(): Promise<SwingTradeValidat
     fillRate,
     verdict,
     recentTrades,
+    confidenceCheck,
   };
 }
 

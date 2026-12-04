@@ -10,8 +10,15 @@
  *      and stop width, shrunk toward broader averages when a bucket is thin
  *   4. an entry is taken only if that probability clears the break-even rate for the
  *      trade's reward:risk plus a margin (requiredWinProb)
+ * Shared so the System Learning tab buckets ideas exactly like the trader does.
  */
-import type { DailyBar } from './yahoo-finance.js';
+
+export interface SwingBar {
+  date: string; // YYYY-MM-DD
+  open: number;
+  high: number;
+  low: number;
+}
 
 export type SwingOutcome = 'target' | 'stop' | 'expiry';
 
@@ -43,7 +50,7 @@ export interface BracketInput {
  * Returns null when there are not enough bars yet (still pending) or levels are invalid.
  * `bars` must be oldest-first and contain only completed sessions.
  */
-export function simulateSwingBracket(bars: DailyBar[], p: BracketInput): BracketSim | null {
+export function simulateSwingBracket(bars: SwingBar[], p: BracketInput): BracketSim | null {
   const sign = p.side === 'BUY' ? 1 : -1;
   const risk = Math.abs(p.entry - p.stop);
   if (!(risk > 0) || !(p.entry > 0)) return null;
