@@ -1,8 +1,35 @@
 # Swing Trade Validation — Underperformance Diagnostics
 
-**Automated:** Paper Trading → Validation tab → Swing Trade. Funnel, verdict, chop vs trend, and recent trades load automatically. No manual scripts.
+**In the app:** Auto-Trading → **System Learning** tab.
+- **Swing confidence check** — every swing idea (taken or not) replayed on daily bars, by
+  confidence, stop width and SPY regime. Source: `swing_idea_log`. See
+  [2026-12-04-swing-confidence-and-regime.md](../cursor/2026-12-04-swing-confidence-and-regime.md).
+- **Raw Diagnostics → Swing — Signal Funnel** — `swing_trade_metrics` counts.
+- `getSwingTradeValidationReport()` also computes the verdict, chop vs trend, close reasons and
+  quick stops below, but the tab does not render them yet; use the SQL here.
+
+Related: per-closed-trade log with regime at entry/exit → [trade-performance-logging.md](../guides/trade-performance-logging.md).
 
 For raw SQL or custom analysis, use the queries below.
+
+## Confidence vs outcome (`swing_idea_log`)
+
+`source = 'scanner'` rows are live ideas from the Dec 4 2026 prompt onward; `source = 'backfill'`
+rows are past swing positions from `paper_trades`. Labeled daily at 4:40 PM ET.
+
+```sql
+SELECT
+  CASE WHEN ROUND(confidence) <= 7 THEN '<=7' WHEN ROUND(confidence) = 8 THEN '8' ELSE '9+' END AS conf,
+  COUNT(*) AS ideas,
+  ROUND(100.0 * AVG((outcome_r > 0)::int), 0) AS won_pct,
+  ROUND(AVG(outcome_r)::numeric, 2) AS avg_r,
+  ROUND(SUM(outcome_r)::numeric, 1) AS total_r
+FROM swing_idea_log
+WHERE outcome IN ('target', 'stop', 'expiry')
+GROUP BY 1 ORDER BY 1;
+```
+
+Walk-forward check of the calibrated gate: `cd auto-trader && npx tsx src/scripts/swing-calibration-report.ts`.
 
 ## Daily Funnel Metrics (`swing_trade_metrics`)
 
@@ -141,9 +168,11 @@ FROM swing;
 
 ---
 
-## 5. B) Bear Market (requires SPY regime — manual cross-ref)
+## 5. B) Bear Market
 
-We don't store SPY regime per trade. To check **B)**:
+SPY regime is stored per idea in `swing_idea_log.spy_above_50` and per closed trade in
+`trade_performance_log.regime_at_entry`. Since Dec 4 2026 new swing longs are skipped while SPY
+is below its 50-day (`SWING_LONG_REGIME_GATE=off` disables). Manual cross-ref for older trades:
 
 1. Export closed swing trades with dates:
 ```sql

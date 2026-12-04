@@ -6,6 +6,11 @@ Logging and analytics only — does not modify trading logic.
 
 When a trade transitions to CLOSED, a record is written to `trade_performance_log` and rolling metrics are available via API.
 
+This covers trades that were taken. For every swing idea the scanner produced (including ones
+never traded), replayed and labeled to check whether confidence predicts outcome, see
+`swing_idea_log` in [2026-12-04-swing-confidence-and-regime.md](../cursor/2026-12-04-swing-confidence-and-regime.md).
+Swing diagnostics overview: [swing-trade-validation.md](../queries/swing-trade-validation.md).
+
 ## Schema (trade_performance_log)
 
 | Column | Type | Description |

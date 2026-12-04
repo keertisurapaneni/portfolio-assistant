@@ -1,7 +1,7 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import { RefreshCw, Brain, TrendingUp, TrendingDown, Minus, CheckCircle, AlertCircle, Clock, PlayCircle } from 'lucide-react';
-import type { DayTradeValidationReport, SwingTradeValidationReport, TuneLogEntry } from '../../../lib/paperTradesApi';
-import { getStrategyTuneLogs, triggerAutoTune } from '../../../lib/paperTradesApi';
+import type { DayTradeValidationReport, SwingTradeValidationReport, SwingConfidenceCheck, SwingIdeaBucket, TuneLogEntry } from '../../../lib/paperTradesApi';
+import { getStrategyTuneLogs, triggerAutoTune, summarizeSwingIdeas } from '../../../lib/paperTradesApi';
 import { fmtUsd } from '../utils';
 import { Spinner } from '../../Spinner';
 
@@ -111,6 +111,116 @@ function TuneRunCard({ entry }: { entry: TuneLogEntry }) {
                 ))}
             </div>
           </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** New-prompt ideas the calibration report wants before the calibrated gate is worth reviewing. */
+const CALIBRATION_REVIEW_IDEAS = 100;
+/** Buckets thinner than this are left out of the "does confidence predict" verdict. */
+const MIN_BUCKET_IDEAS = 5;
+
+type IdeaSource = 'all' | 'scanner' | 'backfill';
+const SOURCE_OPTIONS: Array<{ id: IdeaSource; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'scanner', label: 'New prompt (Dec 4+)' },
+  { id: 'backfill', label: 'Past trades' },
+];
+
+const fmtR = (r: number, digits = 2) => `${r > 0 ? '+' : ''}${r.toFixed(digits)}R`;
+
+function IdeaBucketGrid({ title, rows }: { title: string; rows: SwingIdeaBucket[] }) {
+  return (
+    <div>
+      <p className="text-xs font-semibold text-[hsl(var(--muted-foreground))] uppercase tracking-wide mb-2">{title}</p>
+      <div className={`grid gap-2 ${rows.length === 3 ? 'grid-cols-3' : 'grid-cols-2'}`}>
+        {rows.map(row => (
+          <div key={row.label} className="rounded-lg border border-[hsl(var(--border))] p-3">
+            <p className="text-xs text-[hsl(var(--muted-foreground))]">{row.label}</p>
+            <p className="text-lg font-bold tabular-nums">{row.ideas} <span className="text-xs font-normal text-[hsl(var(--muted-foreground))]">ideas</span></p>
+            {row.ideas > 0 ? (
+              <>
+                <p className={`text-xs ${row.winRatePct >= 50 ? 'text-emerald-600' : 'text-red-600'}`}>{row.winRatePct}% won</p>
+                <p className={`text-xs tabular-nums ${row.avgR > 0 ? 'text-emerald-600' : row.avgR < 0 ? 'text-red-600' : 'text-[hsl(var(--muted-foreground))]'}`}>
+                  Avg {fmtR(row.avgR)} · Total {fmtR(row.totalR, 1)}
+                </p>
+              </>
+            ) : (
+              <p className="text-xs text-[hsl(var(--muted-foreground))]">No data</p>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function SwingConfidenceSection({ check }: { check: SwingConfidenceCheck | null | undefined }) {
+  const [source, setSource] = useState<IdeaSource>('all');
+  const ideas = useMemo(
+    () => (check?.ideas ?? []).filter(i => source === 'all' || i.source === source),
+    [check, source],
+  );
+  const summary = useMemo(() => summarizeSwingIdeas(ideas), [ideas]);
+  const newPromptIdeas = (check?.ideas ?? []).filter(i => i.source === 'scanner').length;
+
+  const scored = summary.byConfidence.filter(b => b.ideas >= MIN_BUCKET_IDEAS);
+  const predictive = scored.length < 2
+    ? null
+    : scored.every((b, i) => i === 0 || b.winRatePct >= scored[i - 1].winRatePct);
+
+  return (
+    <div className="rounded-xl border border-[hsl(var(--border))] bg-white overflow-hidden">
+      <div className="px-4 py-3 border-b border-[hsl(var(--border))] bg-[hsl(var(--secondary))] flex items-center justify-between flex-wrap gap-2">
+        <div>
+          <h3 className="text-sm font-semibold">Swing confidence check</h3>
+          <p className="text-xs text-[hsl(var(--muted-foreground))]">
+            Every swing idea is replayed on daily bars with its stop, T1 target and 5-day hold. Won = ended in profit. Higher confidence should mean a higher win rate.
+          </p>
+        </div>
+        <div className="flex rounded-lg border border-[hsl(var(--border))] overflow-hidden text-xs">
+          {SOURCE_OPTIONS.map(o => (
+            <button
+              key={o.id}
+              onClick={() => setSource(o.id)}
+              className={`px-2.5 py-1 ${source === o.id ? 'bg-blue-500 text-white' : 'bg-white hover:bg-[hsl(var(--secondary))]'}`}
+            >
+              {o.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {!check ? (
+        <p className="p-4 text-sm text-[hsl(var(--muted-foreground))]">Swing idea log not available.</p>
+      ) : (
+        <div className="p-4 space-y-4">
+          <div className="flex items-center gap-3 flex-wrap text-xs">
+            {predictive === null ? (
+              <span className="px-2 py-1 rounded-full bg-slate-100 text-slate-600">Not enough ideas per confidence level yet</span>
+            ) : predictive ? (
+              <span className="px-2 py-1 rounded-full bg-emerald-100 text-emerald-700">Higher confidence is winning more often</span>
+            ) : (
+              <span className="px-2 py-1 rounded-full bg-red-100 text-red-700">Higher confidence is not winning more often</span>
+            )}
+            <span className="text-[hsl(var(--muted-foreground))]">
+              {ideas.length} scored · {check.pending} waiting on their hold window · new-prompt ideas {newPromptIdeas}/{CALIBRATION_REVIEW_IDEAS} before the calibrated gate is reviewed
+            </span>
+          </div>
+
+          {ideas.length === 0 ? (
+            <p className="text-sm text-[hsl(var(--muted-foreground))] text-center py-4">
+              No scored ideas for this filter yet. Ideas are scored at 4:40 PM ET once their hold window has passed.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+              <IdeaBucketGrid title="By confidence" rows={summary.byConfidence} />
+              <IdeaBucketGrid title="By stop width" rows={summary.byStop} />
+              <IdeaBucketGrid title="Longs by market" rows={summary.longsByRegime} />
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -362,6 +472,8 @@ export function ValidationTab({ dayReport, swingReport, onRefresh }: ValidationT
           ))}
         </div>
       </div>
+
+      <SwingConfidenceSection check={swingReport?.confidenceCheck} />
 
       {/* Tune log history */}
       <div>

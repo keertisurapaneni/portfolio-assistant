@@ -54,6 +54,23 @@ confidence means "more likely to profit", and remove logic that isn't working.
      swing entry and stored in the "Order placed" event metadata (`swing_calibration`).
    - Gate (`SWING_CALIBRATED_CONF=on`): require p ≥ (1 + 0.1) / (1 + R to T1).
 
+## How this relates to existing tracking
+
+| Store | What it holds | Shown in app |
+|-------|---------------|--------------|
+| `swing_trade_metrics` | Daily funnel counts (signals → placed → filled) | System Learning → Raw Diagnostics |
+| `paper_trades` | Taken trades; swing report computes regime/close-reason/quick-stop splits | Not rendered (SQL in [swing-trade-validation.md](../queries/swing-trade-validation.md)) |
+| `trade_performance_log` | One row per closed trade, regime at entry/exit | No ([trade-performance-logging.md](../guides/trade-performance-logging.md)) |
+| `swing_idea_log` | Every swing idea incl. untaken, confidence, stop %, R:R, model, replayed outcome | System Learning → **Swing confidence check** |
+
+None of the older stores broke results down by confidence or recorded untaken ideas, which is
+why the inverted confidence wasn't visible in the app.
+
+The **Swing confidence check** section shows win rate and R by confidence bucket, stop width
+(tight < 1.25%) and, for longs, SPY above/below its 50-day, with a filter for new-prompt ideas
+vs past trades. Buckets and the win rule (R > 0) come from `shared/swing-calibration.ts`, the
+same module the trader's calibration uses.
+
 ## Operating it
 
 - One-time: `npx tsx src/scripts/backfill-swing-idea-log.ts` (seeds from swing positions since May).
@@ -66,5 +83,5 @@ confidence means "more likely to profit", and remove logic that isn't working.
 - Overnight gap risk on swings (true gaps, not stop failures) is unaddressed — candidates: avoid
   holding into earnings/known events (blackout exists, 3 days), smaller size into weekends.
 - Whether the model swap caused the tight stops can now be measured from `swing_idea_log.model`.
-- UI still shows the raw scanner confidence; showing the calibrated win rate on Trade Idea cards
+- Trade Idea cards still show the raw scanner confidence; showing the calibrated win rate there
   is a follow-up once the calibration proves out.

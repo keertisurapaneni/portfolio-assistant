@@ -1,13 +1,13 @@
 /**
  * swing_idea_log I/O: label logged swing ideas with their replayed outcome, and build the
- * confidence calibration from labeled ideas. Pure math lives in swing-calibration.ts.
+ * confidence calibration from labeled ideas. Pure math lives in shared/swing-calibration.ts.
  */
 import { getSupabase } from './supabase.js';
 import { fetchDailyBars, type DailyBar } from './yahoo-finance.js';
 import { getETDateString, getETNow } from '../../../shared/date-helpers.js';
 import {
   simulateSwingBracket, buildSwingCalibration, MIN_CALIBRATION_SAMPLES, type SwingCalibration,
-} from './swing-calibration.js';
+} from '../../../shared/swing-calibration.js';
 
 const CALIBRATION_WINDOW_DAYS = 180;
 const CALIBRATION_CACHE_MS = 60 * 60 * 1000;

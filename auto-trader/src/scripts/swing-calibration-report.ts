@@ -8,7 +8,7 @@ import 'dotenv/config';
 import { fetchLabeledSwingIdeas } from '../lib/swing-idea-log.js';
 import {
   buildSwingCalibration, requiredWinProb, confBucket, MIN_CALIBRATION_SAMPLES,
-} from '../lib/swing-calibration.js';
+} from '../../../shared/swing-calibration.js';
 
 const WINDOW_DAYS = 180;
 const ideas = await fetchLabeledSwingIdeas();

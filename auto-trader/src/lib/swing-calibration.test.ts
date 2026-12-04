@@ -4,7 +4,7 @@
  */
 import {
   simulateSwingBracket, buildSwingCalibration, requiredWinProb, confBucket, stopBucket,
-} from './swing-calibration.js';
+} from '../../../shared/swing-calibration.js';
 import type { DailyBar } from './yahoo-finance.js';
 
 function assert(cond: boolean, msg: string) {
