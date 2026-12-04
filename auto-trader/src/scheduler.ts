@@ -90,6 +90,8 @@ import { logClosedTradePerformance } from './lib/tradePerformanceLog.js';
 import { recordTradeClose } from './lib/trade-closer.js';
 import { BreachTracker, isStopBreached, planBackstopClose } from './lib/stop-backstop.js';
 import { fetchDailyBars } from './lib/yahoo-finance.js';
+import { requiredWinProb } from './lib/swing-calibration.js';
+import { loadSwingCalibration, labelPendingSwingIdeas } from './lib/swing-idea-log.js';
 import { generateSuggestedFinds, discoverDipStocks } from './lib/discovery.js';
 import { fetchRecentDailyCandles, detectCandlePatterns } from './lib/candle-patterns.js';
 import { runOptionsScan, autoTradeOption, getOptionsAutoTradeConfig } from './lib/options-scanner.js';
@@ -480,6 +482,19 @@ export function startScheduler(): void {
     }
   }, { timezone: 'America/New_York' });
   log('Nightly ORB pre-session scan: 4:25 PM ET');
+
+  // Swing idea labeling — 4:40 PM ET: replay each logged swing idea's bracket on today's
+  // completed daily bars (swing_idea_log). Feeds the calibrated win probability.
+  cron.schedule('40 16 * * 1-5', async () => {
+    try {
+      const cfg = await loadConfig();
+      const res = await labelPendingSwingIdeas(cfg.swingMaxHoldDays ?? 5);
+      log(`[SwingIdeaLog] labeled ${res.labeled}, pending ${res.pending}, invalid ${res.invalid}`);
+    } catch (err) {
+      console.error('[SwingIdeaLog] labeling failed:', err instanceof Error ? err.message : err);
+    }
+  }, { timezone: 'America/New_York' });
+  log('Swing idea labeling: 4:40 PM ET');
 
   // Earnings IV-crush scanner — 2:30 PM ET, enter calendar spreads for tonight's AMC
   // and tomorrow morning's BMO earnings announcements.
@@ -3811,6 +3826,9 @@ function scanResultToEval(result: string): { status: ScanEvaluationStatus; reaso
   if (result === 'skipped:illiquid')           return { status: 'blocked',   reason: 'Illiquid — volume too low' };
   if (result === 'skipped:poor_win_rate')     return { status: 'blocked',   reason: 'Poor win rate — chronic loser' };
   if (result === 'skipped:dust_trade')        return { status: 'blocked',   reason: 'Position too small to be profitable' };
+  if (result === 'skipped:swing_long_spy_below_sma50') return { status: 'blocked', reason: 'SPY below 50-day — no new swing longs' };
+  if (result === 'skipped:swing_stop_inside_noise')    return { status: 'blocked', reason: 'Stop inside daily noise (< 0.8%)' };
+  if (result === 'skipped:calibrated_win_prob')        return { status: 'blocked', reason: 'Historical win rate too low for this R:R' };
   if (result.startsWith('failed:'))             return { status: 'blocked',   reason: 'Order failed — see logs' };
   return { status: 'blocked', reason: result.replace(/^skipped:/, '') };
 }
@@ -4115,15 +4133,19 @@ async function executeScannerTrade(
   }
 
   // ── Candlestick pattern confidence modifier ───────────────────────────
-  // Applies to scanner-generated day/swing ideas only (not influencer signals,
+  // Applies to scanner-generated day ideas only (not influencer signals,
   // not Suggested Finds, not options). Uses daily bars — no new API calls.
   //
   // Confirming patterns (e.g. bullish engulfing on BUY)  → +0.5 confidence
   // Contradicting patterns (e.g. bearish engulfing on BUY) → -1.0 confidence
   //   If confidence drops below minScannerConfidence, the idea is skipped.
   // Neutral / no pattern detected → no change (non-blocking).
+  //
+  // Not applied to swings (Dec 4 2026): rebuilt on historical bars it touched ~6 of 56 swing
+  // positions with no consistent edge, and +0.5 turned LLM 7s into stored 8s (Math.round),
+  // muddying the confidence-vs-outcome data.
   let candlePatternLog: string[] = [];
-  if (mode === 'DAY_TRADE' || mode === 'SWING_TRADE') {
+  if (mode === 'DAY_TRADE') {
     const candles = await fetchRecentDailyCandles(ticker).catch(() => null);
     if (candles && candles.length >= 3) {
       const result = detectCandlePatterns(candles, signal as 'BUY' | 'SELL');
@@ -4186,7 +4208,9 @@ async function executeScannerTrade(
       const maxStopPct = mode === 'DAY_TRADE' ? (ETF_TICKERS.has(ticker) ? 0.0075 : 0.015) : Infinity;
       const maxStopDist = maxStopPct === Infinity ? Infinity : livePrice * maxStopPct;
       const actualStopDist = Math.abs(entryPrice - stopLoss);
-      if (actualStopDist < minStopDist) {
+      // Swings are not widened: the replay of Aug–Dec 2026 swings showed widening stops while
+      // keeping the target lowered P&L. Sub-0.8% swing stops are skipped below instead.
+      if (actualStopDist < minStopDist && mode === 'DAY_TRADE') {
         stopLoss = signal === 'BUY' ? r2(entryPrice - minStopDist) : r2(entryPrice + minStopDist);
         targetPrice = signal === 'BUY' ? r2(entryPrice + minStopDist * 2) : r2(entryPrice - minStopDist * 2);
         log(`${ticker}: stop too tight (${actualStopDist.toFixed(2)}) — widened to min 0.8% (${minStopDist.toFixed(2)})`);
@@ -4260,6 +4284,16 @@ async function executeScannerTrade(
 
   if (!entryPrice || !stopLoss || !targetPrice) return 'skipped:missing_levels';
 
+  // Swing stop inside normal daily noise (< 0.8% of price) — no room for the trade.
+  // May–Dec 2026: 6 such swings, 33% WR, −$534.
+  if (mode === 'SWING_TRADE') {
+    const stopPct = Math.abs(entryPrice - stopLoss) / entryPrice * 100;
+    if (stopPct < 0.8) {
+      log(`${ticker}: swing skipped — stop ${stopPct.toFixed(2)}% from entry is inside daily noise (min 0.8%)`);
+      return 'skipped:swing_stop_inside_noise';
+    }
+  }
+
   // Day trade: require min 1:1.8 risk/reward
   if (mode === 'DAY_TRADE') {
     const rr = parseRiskReward(faRiskReward);
@@ -4281,6 +4315,32 @@ async function executeScannerTrade(
     if (effectiveRr < MIN_SWING_RISK_REWARD) {
       log(`${ticker}: swing skipped — R:R ${effectiveRr.toFixed(2)} below min ${MIN_SWING_RISK_REWARD} (entry=${entryPrice}, stop=${stopLoss}, target=${targetPrice})`);
       return `skipped:rr_${effectiveRr.toFixed(1)}_min_${MIN_SWING_RISK_REWARD}`;
+    }
+  }
+
+  // ── Calibrated swing win probability ─────────────────────────────────
+  // Estimated from replayed outcomes of logged swing ideas (swing_idea_log), bucketed by
+  // scanner confidence × stop width. Shadow mode by default: logged on every swing entry,
+  // only blocks when SWING_CALIBRATED_CONF=on. Keep it off until the walk-forward report
+  // (scripts/swing-calibration-report.ts) shows the gate improves out-of-sample P&L — on the
+  // Aug–Dec 2026 positions it did not (taken −$3.4k vs skipped +$1.8k).
+  let swingCalibration: { p: number; required: number; n: number; n_cell: number; bucket: string } | null = null;
+  if (mode === 'SWING_TRADE') {
+    const cal = await loadSwingCalibration();
+    if (cal) {
+      const risk = Math.abs(entryPrice - stopLoss);
+      const rewardR = risk > 0 ? Math.abs(targetPrice - entryPrice) / risk : 0;
+      const est = cal.estimate(effectiveScannerConf, risk / entryPrice * 100);
+      const required = requiredWinProb(rewardR);
+      swingCalibration = {
+        p: Number(est.p.toFixed(3)), required: Number(required.toFixed(3)),
+        n: cal.n, n_cell: est.nCell, bucket: `conf ${est.confBucket} / stop ${est.stopBucket}`,
+      };
+      const verdict = est.p >= required ? 'clears' : 'below';
+      log(`${ticker}: calibrated win prob ${(est.p * 100).toFixed(0)}% (${swingCalibration.bucket}, n=${est.nCell}/${cal.n}) ${verdict} break-even+edge ${(required * 100).toFixed(0)}% at ${rewardR.toFixed(2)}R`);
+      if (process.env.SWING_CALIBRATED_CONF === 'on' && est.p < required) {
+        return 'skipped:calibrated_win_prob';
+      }
     }
   }
 
@@ -4432,8 +4492,10 @@ async function executeScannerTrade(
     } catch { /* non-blocking — if we can't check bars, allow the trade */ }
   }
 
-  // SPY regime multiplier for swing BUY: reduce size in bearish macro conditions.
-  // SELL signals handled above with hard gates. Non-blocking: defaults to 1.0 on failure.
+  // SPY regime for swing BUY — mirror of swing SELL Gate A: no new swing longs while SPY is
+  // below its 50-day SMA. May–Dec 2026 swing longs: SPY > SMA50 n=45 +$3,822; SPY < SMA50
+  // n=21 −$2,134 even at the old 0.6× size. SWING_LONG_REGIME_GATE=off restores the old
+  // size multipliers (×0.6 below SMA50, ×0.4 below SMA200). Non-blocking on data failure.
   let spyRegimeMult = 1.0;
   if (mode === 'SWING_TRADE' && signal === 'BUY') {
     try {
@@ -4443,6 +4505,10 @@ async function executeScannerTrade(
         const price = closes[closes.length - 1];
         const sma50 = closes.slice(-50).reduce((a: number, b: number) => a + b, 0) / 50;
         const sma200 = closes.slice(-200).reduce((a: number, b: number) => a + b, 0) / 200;
+        if (price < sma50 && process.env.SWING_LONG_REGIME_GATE !== 'off') {
+          log(`${ticker}: swing BUY blocked — SPY ($${price.toFixed(2)}) below SMA50 ($${sma50.toFixed(2)}) — no new swing longs against the index trend`);
+          return 'skipped:swing_long_spy_below_sma50';
+        }
         if (price < sma200) {
           spyRegimeMult = 0.4;
           log(`${ticker}: SPY below SMA200 — swing BUY size ×0.4 (bearish regime)`);
@@ -4648,7 +4714,12 @@ async function executeScannerTrade(
         action: 'executed', source: 'scanner', mode,
         scanner_signal: signal, scanner_confidence: Math.round(effectiveScannerConf),
         fa_recommendation: faRec, fa_confidence: faConf != null ? Math.round(faConf) : null,
-        ...(candlePatternLog.length > 0 && { metadata: { candle_patterns: candlePatternLog } }),
+        ...((candlePatternLog.length > 0 || swingCalibration) && {
+          metadata: {
+            ...(candlePatternLog.length > 0 && { candle_patterns: candlePatternLog }),
+            ...(swingCalibration && { swing_calibration: swingCalibration }),
+          },
+        }),
       }, accountType);
 
       // Push executed trade into trade_scans so it shows in Trade Signals UI.
