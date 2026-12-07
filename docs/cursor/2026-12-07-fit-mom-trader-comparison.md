@@ -36,8 +36,9 @@ strategies (reconciliation-cover rows alone −$16,587).
    4 PM and the position sat overnight unprotected — 12 of the last 50 day trades. TP/SL
    children are now GTC (entry stays DAY); the next-morning stale close cancels them first,
    and the orphan-bracket cleanup also runs after the 4:05 PM sweep.
-   `start.sh` now runs `caffeinate -i -s` alongside the trader so the Mac doesn't idle-sleep.
-   Closing the lid still sleeps it — GTC only means a stop exists overnight, not that we're flat.
+   `caffeinate` can't be used: the managed Mac's security tooling (Kandji/Falcon) kills it.
+   Keep the Mac plugged in, lid open, through 4:05 PM ET (or move the trader to an always-on
+   machine) — GTC only means a stop exists overnight, not that we're flat.
 
 ## Evaluated and not built
 
