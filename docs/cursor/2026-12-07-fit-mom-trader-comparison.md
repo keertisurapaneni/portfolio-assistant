@@ -56,26 +56,29 @@ strategies (reconciliation-cover rows alone −$16,587).
   break-even 0.55R. The gain needs stop-modify logic we don't have, on a small sample — deferred.
 - **Two-trades-a-day cap:** first trade of the day +$7,528 (n=69), second −$556 (n=29); a cap
   would have cut total P&L to $6,973. Not adopted.
-- Not built yet: volume profile (POC/VAH/VAL).
+- Not built yet: volume profile (POC/VAH/VAL), VWAP slope "chop" filter.
 
-## Her market-reading rules vs our own trades (follow-up, same day)
+## Her market-reading rules vs our own trades (follow-up, same day — corrected)
 
-120 bracket day trades Jun 1 – Dec 7, tagged by the ORB gate event logged before each order:
+90 bracket day trades Jun 17 – Dec 7 (ORB gate events only exist from Jun 17), tagged by the
+ORB event logged before each order. R = P&L ÷ planned risk, capped to [−3, 5].
 
-| Entry type | n | Win | P&L | Median R |
-|---|---|---|---|---|
-| Inside ORB near the boundary (pre-breakout) | 35 | 69% | +$3,247 | +0.92 |
-| Already outside the ORB / after noon | 73 | 63% | +$5,054 | +0.38 |
-| Mid-range chop overridden by a VWAP reclaim | 14 | 43% | −$317 | −0.10 |
+| Entry type | n | Win | P&L | Avg R | 1st half / 2nd half |
+|---|---|---|---|---|---|
+| Inside ORB near the boundary (pre-breakout) | 35 | 69% | +$3,247 | 1.24 | +$2,675 / +$572 |
+| No ORB event, before noon (already outside ORB) | 28 | 68% | +$2,346 | 0.97 | +$124 / +$2,222 |
+| After noon (gate off) | 13 | 69% | +$1,265 | 1.45 | +$769 / +$496 |
+| Mid-range chop overridden by a VWAP reclaim | 14 | 43% | −$317 | 0.23 | +$268 / −$584 |
 
-- **Wait for a 5-min close outside the ORB — not adopted.** Our pre-breakout entries are the
-  best bucket; confirming later gives worse prices on exactly those trades.
-- **Don't trade chop — adopted.** Removed the VWAP-reclaim override of the ORB chop gate;
-  mid-range day-trade entries are now always skipped (`vwap_confluence` still bypasses the gate).
-- **Flat VWAP = stay out — not adopted.** 32 recent trades with 5-min bars: 26 entered on a flat
-  VWAP (30-min VWAP move < half a 5-min bar range) still won 62% for +$2,760. Sloping with the
-  trade went 6/6 (+$1,099) — too few to act on; re-check when n ≥ 30.
-- **Avoid lunch / afternoon — not adopted.** Entries after noon: 13 trades, 69%, +$1,265.
+- **Don't trade chop — tried and reverted (#514 → revert).** The chop group's −$317 is NVDA −$300
+  and SMH −$356 on Oct 6, both held overnight with no stop (the EOD-sleep bug fixed in #512).
+  The other 12 trades made +$339. Not enough evidence to block these entries.
+- **Wait for a 5-min close outside the ORB — not tested yet.** The bucket table can't answer it;
+  it needs a replay that delays each pre-breakout entry to the confirming close.
+- **Flat VWAP = stay out — inconclusive.** 32 recent trades with 5-min bars; the "flat" threshold
+  put 26 of 32 in one bucket, so the split has no power.
+- **Avoid afternoons — not supported** (13 trades, 69%, +$1,265).
+- Pre-breakout entries are still the best bucket, but most of their P&L came in the first half.
 
 ## Trade-offs / what to watch
 
