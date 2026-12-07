@@ -106,7 +106,7 @@ import { checkVwapConfluenceSetups, type ConfluenceResult } from './lib/vwap-con
 import { checkFibRetraceSetups, type FibRetraceResult } from './lib/fib-retrace-scanner.js';
 import { checkEmaPullbackSetups, type EmaPullbackResult } from './lib/ema-pullback-scanner.js';
 import { isInsideOrb, fetchOrb } from './lib/orb.js';
-import { evaluateVwapAlignment, detectVwapReclaim } from './lib/vwap.js';
+import { evaluateVwapAlignment } from './lib/vwap.js';
 import { checkTrendFilter } from './lib/trend-filter.js';
 import { getStreakMultiplier } from './lib/streak-tracker.js';
 import { getActiveNewsBlackout } from './lib/econ-calendar.js';
@@ -4097,9 +4097,8 @@ async function executeScannerTrade(
   }
 
   // ── ORB (Opening Range Breakout) chop gate ───────────────────────────
-  // Day trades only. If the ticker is stuck inside its 15-min opening range,
-  // the market is choppy — but check for a VWAP reclaim before blocking.
-  // Somesh's rule: one 5-min candle closing above VWAP signals chop is ending.
+  // Day trades only. Inside the 15-min opening range near the boundary in the trade
+  // direction = pre-breakout setup (allowed); in the middle of the range = chop (skipped).
   // Gate is non-blocking on data failure (isInsideOrb returns false when unavailable).
   // Gate expires after 12 PM ET — the opening range is stale by afternoon.
   // Skip for vwap_confluence — the strategy IS a chop-exit play.
@@ -4118,20 +4117,13 @@ async function executeScannerTrade(
         metadata: { orb_high: orb.high, orb_low: orb.low, current_price: orb.currentPrice },
       });
     } else if (choppy) {
-      const reclaim = await detectVwapReclaim(ticker, signal as 'BUY' | 'SELL');
-      if (reclaim.reclaimed) {
-        log(`${ticker}: inside ORB (choppy) but VWAP ${signal === 'BUY' ? 'reclaimed' : 'broke down'} — proceeding (${reclaim.log})`);
-        persistEvent(ticker, 'info', `ORB chop overridden by VWAP reclaim: ${reclaim.log}`, {
-          action: 'proceeding', source: 'scanner', mode,
-          metadata: { vwap: reclaim.vwap, current_price: reclaim.currentPrice },
-        });
-      } else {
-        log(`${ticker}: inside ORB (choppy middle), no VWAP reclaim — skipping ${signal} day trade (${reclaim.log})`);
-        persistEvent(ticker, 'skipped', `Inside ORB — choppy middle, no VWAP reclaim`, {
-          action: 'skipped', source: 'scanner', mode, skip_reason: 'inside_orb',
-        });
-        return 'skipped:inside_orb';
-      }
+      // No VWAP-reclaim override: mid-range entries it let through went 6W/8L, −$317 (Jun–Dec 2026),
+      // while boundary plays went 69% / +$3,247.
+      log(`${ticker}: inside ORB (choppy middle) — skipping ${signal} day trade`);
+      persistEvent(ticker, 'skipped', `Inside ORB — choppy middle`, {
+        action: 'skipped', source: 'scanner', mode, skip_reason: 'inside_orb',
+      });
+      return 'skipped:inside_orb';
     }
   }
 

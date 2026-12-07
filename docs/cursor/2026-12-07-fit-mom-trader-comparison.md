@@ -56,7 +56,26 @@ strategies (reconciliation-cover rows alone −$16,587).
   break-even 0.55R. The gain needs stop-modify logic we don't have, on a small sample — deferred.
 - **Two-trades-a-day cap:** first trade of the day +$7,528 (n=69), second −$556 (n=29); a cap
   would have cut total P&L to $6,973. Not adopted.
-- Not built yet: volume profile (POC/VAH/VAL), VWAP slope "chop" filter.
+- Not built yet: volume profile (POC/VAH/VAL).
+
+## Her market-reading rules vs our own trades (follow-up, same day)
+
+120 bracket day trades Jun 1 – Dec 7, tagged by the ORB gate event logged before each order:
+
+| Entry type | n | Win | P&L | Median R |
+|---|---|---|---|---|
+| Inside ORB near the boundary (pre-breakout) | 35 | 69% | +$3,247 | +0.92 |
+| Already outside the ORB / after noon | 73 | 63% | +$5,054 | +0.38 |
+| Mid-range chop overridden by a VWAP reclaim | 14 | 43% | −$317 | −0.10 |
+
+- **Wait for a 5-min close outside the ORB — not adopted.** Our pre-breakout entries are the
+  best bucket; confirming later gives worse prices on exactly those trades.
+- **Don't trade chop — adopted.** Removed the VWAP-reclaim override of the ORB chop gate;
+  mid-range day-trade entries are now always skipped (`vwap_confluence` still bypasses the gate).
+- **Flat VWAP = stay out — not adopted.** 32 recent trades with 5-min bars: 26 entered on a flat
+  VWAP (30-min VWAP move < half a 5-min bar range) still won 62% for +$2,760. Sloping with the
+  trade went 6/6 (+$1,099) — too few to act on; re-check when n ≥ 30.
+- **Avoid lunch / afternoon — not adopted.** Entries after noon: 13 trades, 69%, +$1,265.
 
 ## Trade-offs / what to watch
 

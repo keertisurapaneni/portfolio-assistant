@@ -18,8 +18,8 @@
  *
  * Usage in the auto-trader:
  *   1. Confidence MODIFIER on day trades (+0.3 when near VWAP and aligned).
- *   2. Chop-exit gate: when ORB says "inside" (choppy), detectVwapReclaim()
- *      can override the block if VWAP was just reclaimed — turning chop into an entry.
+ *   2. detectVwapReclaim() drives options-scalp entries. It no longer overrides the
+ *      day-trade ORB chop gate (those mid-range entries lost money, Jun–Dec 2026).
  *   Always a no-op before 10 AM ET and on data failure.
  */
 
