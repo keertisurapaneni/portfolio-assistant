@@ -425,7 +425,7 @@ export function SettingsTab({ config, onUpdate }: SettingsTabProps) {
               onChange={v => onUpdate({ baseAllocationPct: v })} min={0.5} max={20} step={0.5}
               help="% of max allocation per trade (day/swing/long-term)" />
             <SettingsInput label="Max Position %" value={config.maxPositionPct}
-              onChange={v => onUpdate({ maxPositionPct: v })} min={1} max={20} step={1}
+              onChange={v => onUpdate({ maxPositionPct: v })} min={1} max={30} step={1}
               help="Max single-position % of portfolio" />
             <SettingsInput label="Risk Per Trade %" value={config.riskPerTradePct}
               onChange={v => onUpdate({ riskPerTradePct: v })} min={0.25} max={5} step={0.25}

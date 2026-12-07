@@ -134,9 +134,10 @@ export const DEFAULT_CONFIG: AutoTraderConfig = {
   ltProfitTakePct: 15,
   ltMaxHoldDays: 0,
   ltTrailingStopPct: 10,
-  dayTradeMaxDailyLoss: 1000,
-  dayTradeRiskPerTrade: 200,
-  dayTradeMaxPositionSize: 50_000,
+  // $1M paper account: 0.25% risk per day trade; daily loss stop at 3R.
+  dayTradeMaxDailyLoss: 7500,
+  dayTradeRiskPerTrade: 2500,
+  dayTradeMaxPositionSize: 250_000,
   influencerDailyLossMax: 500,
   tradeSignalsEnabled: true,
   suggestedFindsEnabled: true,
