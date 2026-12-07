@@ -57,6 +57,13 @@ export interface AutoTraderConfig {
   ltTrailingStopPct: number;
   dayTradeMaxDailyLoss: number;
   /**
+   * Scanner day trades: dollars lost if the stop is hit (qty = risk ÷ stop distance).
+   * 0 = legacy flat sizing capped at positionSize.
+   */
+  dayTradeRiskPerTrade: number;
+  /** Notional cap for a risk-sized scanner day trade. */
+  dayTradeMaxPositionSize: number;
+  /**
    * Max total loss from influencer/external signals in a single day.
    * When exceeded, new external signals are blocked but the internal scanner
    * can still trade (subject to dayTradeMaxDailyLoss). 0 = disabled.
@@ -128,6 +135,8 @@ export const DEFAULT_CONFIG: AutoTraderConfig = {
   ltMaxHoldDays: 0,
   ltTrailingStopPct: 10,
   dayTradeMaxDailyLoss: 1000,
+  dayTradeRiskPerTrade: 200,
+  dayTradeMaxPositionSize: 50_000,
   influencerDailyLossMax: 500,
   tradeSignalsEnabled: true,
   suggestedFindsEnabled: true,

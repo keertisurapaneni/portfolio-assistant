@@ -109,7 +109,7 @@ import { isInsideOrb, fetchOrb } from './lib/orb.js';
 import { evaluateVwapAlignment, detectVwapReclaim } from './lib/vwap.js';
 import { checkTrendFilter } from './lib/trend-filter.js';
 import { getStreakMultiplier } from './lib/streak-tracker.js';
-import { getEconDayProfile } from './lib/econ-calendar.js';
+import { getActiveNewsBlackout } from './lib/econ-calendar.js';
 import { finnhubFetch } from './lib/finnhub.js';
 import { warmPositionPriceCache } from './routes/positions.js';
 import { generateMorningBrief } from './lib/morning-brief.js';
@@ -267,6 +267,7 @@ const RETRYABLE_SKIP_PREFIXES = [
   'skipped:swing_volume_divergence',
   'skipped:market_direction_bearish',
   'skipped:market_direction_bullish',
+  'skipped:news_blackout',
   'failed:order',      // transient IB connectivity failure — retry next cycle
   'failed:no_contract', // IB connection down — retry when reconnected
 ];
@@ -377,6 +378,9 @@ export function startScheduler(): void {
       log('[EOD Safety] 4:05 PM sweep — catching any trades placed after 3:55 PM EOD run');
       await closeAllDayTrades(config);
     }
+    // Day-trade TP/SL are GTC: cancel any left behind by a trade that closed today.
+    await cancelOrphanedBracketOrders().catch(err =>
+      log(`[BracketCleanup] 4:05 PM run failed: ${err instanceof Error ? err.message : err}`));
   }, { timezone: 'America/New_York' });
 
   // 4:05 PM — promote today's profitable day-trade tickers to the scanner watchlist
@@ -1207,6 +1211,15 @@ async function checkStaleDayTrades(positions: EnrichedPosition[]): Promise<void>
       : 'unknown';
 
     log(`  ${trade.ticker}: stale DAY_TRADE from ${tradeDate} — attempting close`);
+
+    // Day-trade TP/SL are GTC, so they are still live in IB — cancel before closing or a later
+    // stop/target fill would oversell into an accidental short.
+    const staleConn = getConnectionForAccount('paper');
+    for (const [label, id] of [['TP', trade.ib_tp_order_id], ['SL', trade.ib_sl_order_id]] as const) {
+      if (!id) continue;
+      try { staleConn.cancelOrder(parseInt(id, 10)); log(`  ${trade.ticker}: cancelled bracket ${label} #${id}`); }
+      catch (e) { log(`  ${trade.ticker}: cancel ${label} #${id} failed: ${e instanceof Error ? e.message : 'unknown'}`); }
+    }
 
     const fillPrice = trade.fill_price ?? trade.entry_price ?? 0;
     const isLong = trade.signal === 'BUY';
@@ -3450,6 +3463,18 @@ function calculatePositionSize(
     : mode === 'DAY_TRADE' ? config.positionSize
     : hardMaxDollar;
 
+  // Fixed dollar risk per day trade: the same loss at the stop whatever the stop width.
+  // Jun–Dec 2026 bracket day trades were +$7,984 at a flat ~$10K (median risk $77/trade);
+  // the notional cap stops a tight stop from ballooning the share count.
+  if (mode === 'DAY_TRADE' && config.dayTradeRiskPerTrade > 0 && price > 0
+      && stopLoss && entryPrice && Math.abs(entryPrice - stopLoss) > 0) {
+    const risk = config.dayTradeRiskPerTrade * regimeMultiplier * drawdownMultiplier * streakMultiplier;
+    const qtyByRisk = Math.floor(risk / Math.abs(entryPrice - stopLoss));
+    const qtyByCap = Math.floor(config.dayTradeMaxPositionSize / price);
+    const quantity = Math.max(1, Math.min(qtyByRisk, qtyByCap));
+    return { quantity, dollarSize: quantity * price };
+  }
+
   if (!config.useDynamicSizing || price <= 0) {
     const cappedSize = Math.min(config.positionSize, modeMaxDollar);
     const qty = Math.max(1, Math.floor(cappedSize / price));
@@ -3811,6 +3836,7 @@ function scanResultToEval(result: string): { status: ScanEvaluationStatus; reaso
   if (result === 'executed')                    return { status: 'executed',  reason: 'Order placed' };
   if (result === 'skipped:inside_orb')          return { status: 'watching',  reason: 'ORB — waiting for breakout' };
   if (result === 'skipped:outside-market-hours')return { status: 'watching',  reason: 'Outside market hours' };
+  if (result === 'skipped:news_blackout')       return { status: 'watching',  reason: 'High-impact US release — waiting it out' };
   if (result.startsWith('skipped:rr_'))         return { status: 'watching',  reason: 'R/R too low at current price' };
   if (result === 'skipped:no_long_to_sell')     return { status: 'blocked',   reason: 'No position to close' };
   if (result === 'skipped:duplicate')           return { status: 'blocked',   reason: 'Already trading this ticker' };
@@ -3849,6 +3875,14 @@ async function executeScannerTrade(
   // spreads are widest right at open. The dedicated 9:36 first-candle cron
   // handles first-candle setups; scanner trades shouldn't race it.
   if (!isMarketHoursET() || getETMinutes() < 9 * 60 + 35) return 'skipped:outside-market-hours';
+
+  if (mode === 'DAY_TRADE' || mode === 'SWING_TRADE') {
+    const release = await getActiveNewsBlackout();
+    if (release) {
+      log(`${ticker}: skipped — news blackout (${release.title} at ${release.date})`);
+      return 'skipped:news_blackout';
+    }
+  }
 
   // ── Liquidity gate ─────────────────────────────────────────────────
   // Block day trades on stocks below $50 or with abnormally low volume
@@ -4348,14 +4382,6 @@ async function executeScannerTrade(
   const kellyMult = await calculateKellyMultiplier(config);
   const vixMult = await getVixRegimeMultiplier();
 
-  // High-impact economic event days (FOMC, CPI, NFP, etc.) → halve position size.
-  // These days produce outsized volatility that wrecks directional day trades.
-  const econProfile = mode === 'DAY_TRADE' ? await getEconDayProfile() : null;
-  const econMult = econProfile?.positionSizeMultiplier ?? 1.0;
-  if (econProfile?.isHighImpact && econMult < 1.0) {
-    log(`${ticker}: high-impact econ day — position size ×${econMult} (${econProfile.events.map(e => e.event).join(', ')})`);
-  }
-
   const streakMult = await getStreakMultiplier(mode);
   if (streakMult < 1.0) log(`${ticker}: cold streak active for ${mode} — sizing ×${streakMult}`);
 
@@ -4388,7 +4414,7 @@ async function executeScannerTrade(
 
   const sizingRaw = calculatePositionSize(config, {
     price: entryPrice, mode, entryPrice, stopLoss,
-    drawdownMultiplier: dd.multiplier * kellyMult * vixMult * econMult,
+    drawdownMultiplier: dd.multiplier * kellyMult * vixMult,
     streakMultiplier: streakMult * winRateMult,
   });
   // Scanner trades (AI-generated, not expert-vetted) must be capped per mode.
@@ -4398,8 +4424,10 @@ async function executeScannerTrade(
   //
   // Confidence-based sizing: high-confidence BUY signals get larger positions.
   // Data (430 trades): conf 9 multiplied trades were net +$1,102 (+$985 vs $5K cap).
+  const dayTradeRiskSized = mode === 'DAY_TRADE' && config.dayTradeRiskPerTrade > 0 && stopLoss != null;
   const baseCap = mode === 'SWING_TRADE'
     ? (config.swingPositionSize > 0 ? config.swingPositionSize : 5000)
+    : dayTradeRiskSized ? config.dayTradeMaxPositionSize
     : (config.positionSize > 0 ? config.positionSize : 5000);
   // Confidence upsizing applies to NON-swing modes only.
   // Nov 13 2026 audit (paper_trades, filled BUYs, ex-reconciliation covers):
@@ -4409,7 +4437,8 @@ async function executeScannerTrade(
   // For swings, higher scanner confidence is INVERSELY related to outcome and the 1.5x/2.0x
   // multiplier was inflating the losing tiers (avg notional $12.8k vs $10.0k at conf 7).
   // Do not re-enable for swings without fresh data showing conf 8+ swings are net positive.
-  const confMultiplier = mode === 'SWING_TRADE' ? 1.0
+  // Risk-sized day trades keep the same dollar risk on every trade, so no confidence upsizing.
+  const confMultiplier = mode === 'SWING_TRADE' || dayTradeRiskSized ? 1.0
     : (signal === 'BUY' && scannerConf >= 9) ? 2.0
     : (signal === 'BUY' && scannerConf >= 8) ? 1.5
     : 1.0;
@@ -4600,6 +4629,10 @@ async function executeScannerTrade(
   }
 
   const tif = mode === 'DAY_TRADE' ? 'DAY' : 'GTC';
+  // Day-trade entries expire at the close, but the stop/target stay GTC: when the Mac sleeps
+  // through the 3:55 PM sweep the position would otherwise sit overnight with no stop
+  // (12 of 50 day trades Sep 14–Dec 4, e.g. NVDA −$300 / SMH −$356 vs ~$100 planned risk).
+  const childTif = 'GTC';
 
   let primaryResult: string | undefined;
   for (const { connection, accountType } of connections) {
@@ -4626,6 +4659,7 @@ async function executeScannerTrade(
         stopLoss,
         takeProfit: targetPrice,
         tif,
+        childTif,
       });
 
       if (result.timedOut) {
@@ -5575,9 +5609,10 @@ async function executeExternalStrategySignal(
           entryPrice: effectiveEntryPrice!,
           stopLoss: effectiveStopLoss!,
           takeProfit: effectiveTargetPrice!,
-          // DAY_PENNY is same-day intraday — expire at close like DAY_TRADE.
-          // GTC would allow after-hours fills, creating overnight exposure.
+          // DAY_PENNY is same-day intraday — the entry expires at close like DAY_TRADE.
+          // TP/SL stay GTC (RTH-only fills) so a missed EOD sweep still leaves a stop in place.
           tif: (signal.mode === 'DAY_TRADE' || signal.mode === 'DAY_PENNY') ? 'DAY' : 'GTC',
+          childTif: 'GTC',
         });
         ibOrderId = String(result.parentOrderId);
         ibTpOrderId = String(result.takeProfitOrderId);
@@ -8899,6 +8934,7 @@ async function runSchedulerCycle(): Promise<void> {
                     stopLoss: entry.stopLoss,
                     takeProfit: entry.targetPrice,
                     tif: 'DAY',
+                    childTif: 'GTC',
                   });
 
                   await createPaperTrade({
