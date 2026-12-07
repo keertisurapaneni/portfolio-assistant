@@ -51,6 +51,8 @@ export interface BracketOrderParams {
   stopLoss: number;
   takeProfit: number;
   tif?: 'DAY' | 'GTC';
+  /** TIF for the TP/SL children; defaults to `tif`. GTC keeps the stop alive if the EOD sweep never runs. */
+  childTif?: 'DAY' | 'GTC';
 }
 
 export interface BracketOrderResult {
@@ -819,7 +821,7 @@ export class IBConnection {
       throw new Error(`${this.tag} IB connection warming up — orders blocked for ${waitSec}s more after reconnect`);
     }
 
-    const { symbol, side, quantity, entryPrice, stopLoss, takeProfit, tif = 'GTC' } = params;
+    const { symbol, side, quantity, entryPrice, stopLoss, takeProfit, tif = 'GTC', childTif = tif } = params;
 
     if (tif === 'DAY') {
       const etNow = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
@@ -840,6 +842,7 @@ export class IBConnection {
       const slId = this.getNextOrderId();
       const closeSide = side === 'BUY' ? OrderAction.SELL : OrderAction.BUY;
       const ibTif = tif === 'DAY' ? TimeInForce.DAY : TimeInForce.GTC;
+      const ibChildTif = childTif === 'DAY' ? TimeInForce.DAY : TimeInForce.GTC;
 
       const parentOrder: Order = {
         action: side === 'BUY' ? OrderAction.BUY : OrderAction.SELL,
@@ -856,7 +859,7 @@ export class IBConnection {
         totalQuantity: quantity,
         lmtPrice: takeProfit,
         parentId,
-        tif: ibTif,
+        tif: ibChildTif,
         transmit: false,
       };
 
@@ -866,7 +869,7 @@ export class IBConnection {
         totalQuantity: quantity,
         auxPrice: stopLoss,
         parentId,
-        tif: ibTif,
+        tif: ibChildTif,
         transmit: true,
       };
 

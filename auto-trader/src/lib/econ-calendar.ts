@@ -1,100 +1,100 @@
 /**
  * Economic Event Calendar Gate
  *
- * SMB Capital insight: ~25% of trading days have high-impact economic events
- * (FOMC, CPI, NFP, PCE, GDP) that cause outsized market volatility. These days
- * wreck premium-selling and directional day trades alike.
+ * High-impact US releases (FOMC, CPI, NFP, PCE, ISM, Fed chair) spike price in the
+ * minutes around the release and stop out good entries. New scanner entries are blocked
+ * from BLACKOUT_BEFORE_MIN before to BLACKOUT_AFTER_MIN after each release.
  *
- * This module fetches today's economic calendar from Finnhub at market open and
- * determines whether any high-impact events are scheduled. The scheduler can
- * then halve day-trade position sizes on those days to reduce risk.
+ * Source: Forex Factory weekly feed (free; country, impact and ET timestamp per event).
+ * Finnhub's /calendar/economic is a paid endpoint — our key returns 403, so the previous
+ * Finnhub-based version of this gate never fired.
  */
 
-import { finnhubFetch, FINNHUB_KEY } from './finnhub.js';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-// Events that historically cause outsized intraday volatility.
-// Matched case-insensitively against the Finnhub event description.
-const HIGH_IMPACT_KEYWORDS = [
-  'fomc',
-  'federal funds rate',
-  'interest rate decision',
-  'nonfarm payroll', 'non-farm payroll', 'nfp',
-  'consumer price index', 'cpi',
-  'producer price index', 'ppi',
-  'gross domestic product', 'gdp',
-  'pce price index', 'pce',
-  'unemployment rate',
-  'retail sales',
-  'ism manufacturing',
-  'ism services',
-  'fed chair', 'powell',
-];
+const FEED_URL = 'https://nfs.faireconomy.media/ff_calendar_thisweek.json';
+const CACHE_MS = 60 * 60 * 1000;
+/** The feed rate-limits aggressively (HTTP 429); retry sooner after a failure. */
+const RETRY_MS = 10 * 60 * 1000;
+/** Survives restarts so a restart doesn't refetch or lose the week's events. */
+const DISK_CACHE = join(tmpdir(), 'auto-trader-econ-calendar.json');
+export const BLACKOUT_BEFORE_MIN = 5;
+export const BLACKOUT_AFTER_MIN = 15;
+/** Press conferences and speeches move price for their whole duration (~1 hour). */
+const LIVE_EVENT_AFTER_MIN = 60;
+const LIVE_EVENT = /press conference|speaks|testifies/i;
+
+export interface EconEvent {
+  title: string;
+  /** Epoch ms. */
+  at: number;
+  /** ISO timestamp as published (ET offset). */
+  date: string;
+}
 
 export interface EconDayProfile {
   isHighImpact: boolean;
-  events: Array<{ event: string; time: string; impact: string }>;
-  positionSizeMultiplier: number;  // 1.0 = normal, 0.5 = halved
+  events: EconEvent[];
 }
 
-let _cachedProfile: EconDayProfile | null = null;
-let _cachedDate: string | null = null;
+let _cache: { at: number; ok: boolean; events: EconEvent[] } | null = null;
+let _warned = false;
 
-function todayET(): string {
-  return new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
-}
-
-/**
- * Fetch today's economic calendar and classify the day.
- * Cached per trading day — only one Finnhub call per session.
- */
-export async function getEconDayProfile(): Promise<EconDayProfile> {
-  const dateStr = todayET();
-  if (_cachedProfile && _cachedDate === dateStr) return _cachedProfile;
-
-  const defaultProfile: EconDayProfile = {
-    isHighImpact: false, events: [], positionSizeMultiplier: 1.0,
-  };
-
-  if (!FINNHUB_KEY) {
-    _cachedProfile = defaultProfile;
-    _cachedDate = dateStr;
-    return defaultProfile;
-  }
-
+function readDiskCache(): { at: number; events: EconEvent[] } | null {
   try {
-    const url = `https://finnhub.io/api/v1/calendar/economic?from=${dateStr}&to=${dateStr}&token=${FINNHUB_KEY}`;
-    const data = await finnhubFetch<{
-      economicCalendar?: Array<{ event: string; time: string; impact?: string }>;
-    }>(url);
-    if (!data) throw new Error('Finnhub econ calendar: no data');
+    const c = JSON.parse(readFileSync(DISK_CACHE, 'utf8'));
+    return Array.isArray(c?.events) && typeof c.at === 'number' ? c : null;
+  } catch { return null; }
+}
 
-    const events = (data.economicCalendar ?? []).map(e => ({
-      event: e.event,
-      time: e.time,
-      impact: e.impact ?? 'low',
-    }));
-
-    const highImpactEvents = events.filter(e => {
-      if (e.impact === 'high') return true;
-      const lower = e.event.toLowerCase();
-      return HIGH_IMPACT_KEYWORDS.some(kw => lower.includes(kw));
-    });
-
-    const isHighImpact = highImpactEvents.length > 0;
-
-    const profile: EconDayProfile = {
-      isHighImpact,
-      events: highImpactEvents.length > 0 ? highImpactEvents : events.slice(0, 5),
-      positionSizeMultiplier: isHighImpact ? 0.5 : 1.0,
-    };
-
-    _cachedProfile = profile;
-    _cachedDate = dateStr;
-    return profile;
-  } catch (err) {
-    console.warn(`[EconCalendar] Fetch failed: ${err instanceof Error ? err.message : err}`);
-    _cachedProfile = defaultProfile;
-    _cachedDate = dateStr;
-    return defaultProfile;
+/** This week's high-impact US events. Refreshed hourly; falls back to the last good copy (fail-open when none). */
+export async function getHighImpactUsEvents(): Promise<EconEvent[]> {
+  if (!_cache) {
+    const disk = readDiskCache();
+    if (disk) _cache = { ...disk, ok: true };
   }
+  if (_cache && Date.now() - _cache.at < (_cache.ok ? CACHE_MS : RETRY_MS)) return _cache.events;
+  try {
+    const res = await fetch(FEED_URL, { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; PortfolioAssistant/1.0)' } });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json() as Array<{ title: string; country: string; date: string; impact: string }>;
+    const events = data
+      .filter(e => e.country === 'USD' && e.impact === 'High')
+      .map(e => ({ title: e.title, date: e.date, at: Date.parse(e.date) }))
+      .filter(e => Number.isFinite(e.at));
+    _cache = { at: Date.now(), ok: true, events };
+    _warned = false;
+    try { writeFileSync(DISK_CACHE, JSON.stringify({ at: _cache.at, events })); } catch { /* cache is best-effort */ }
+    return events;
+  } catch (err) {
+    const events = _cache?.events ?? [];
+    if (!_warned) {
+      console.warn(`[EconCalendar] Feed fetch failed (${err instanceof Error ? err.message : err}) — ` +
+        (events.length ? `using last good copy (${events.length} events)` : 'news blackout off until it recovers'));
+    }
+    _warned = true;
+    _cache = { at: Date.now(), ok: false, events };
+    return events;
+  }
+}
+
+function etDate(ms: number): string {
+  return new Date(ms).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+}
+
+export async function getEconDayProfile(now = Date.now()): Promise<EconDayProfile> {
+  const today = etDate(now);
+  const events = (await getHighImpactUsEvents()).filter(e => etDate(e.at) === today);
+  return { isHighImpact: events.length > 0, events };
+}
+
+/** The release whose blackout window contains `now`, if any. */
+export async function getActiveNewsBlackout(now = Date.now()): Promise<EconEvent | null> {
+  const events = await getHighImpactUsEvents();
+  return events.find(e => {
+    const afterMin = LIVE_EVENT.test(e.title) ? LIVE_EVENT_AFTER_MIN : BLACKOUT_AFTER_MIN;
+    return now >= e.at - BLACKOUT_BEFORE_MIN * 60_000 && now <= e.at + afterMin * 60_000;
+  }) ?? null;
 }
