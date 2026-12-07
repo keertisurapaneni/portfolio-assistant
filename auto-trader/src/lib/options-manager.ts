@@ -13,7 +13,7 @@ import { getSupabase, createAutoTradeEvent } from './supabase.js';
 import { recordTradeClose } from './trade-closer.js';
 import { ACTIVE_STATUSES, CLOSED_STATUSES, OPTIONS_MODES } from '../../../shared/trade-status-sets.js';
 import { getOptionsAutoTradeConfig, autoTradeOption, type OptionsTradeTicket } from './options-scanner.js';
-import { getOptionsChain } from './options-chain.js';
+import { getOptionsChain, getOptionGreeksForContract, findCoveredCallContract } from './options-chain.js';
 import { finnhubFetch, FINNHUB_KEY } from './finnhub.js';
 import { fetchExpiryDayClose } from './option-settlement.js';
 import {
@@ -22,6 +22,7 @@ import {
   getDefaultAccount,
   cancelOrder,
   requestPositions,
+  requestOpenOrders,
 } from '../ib-connection.js';
 
 /** scanner_reason for synthetic BUY share lots created on put assignment */
@@ -118,6 +119,7 @@ async function evaluateAndRollPut(
   const sb = getSupabase();
   const premiumCollected = pos.option_premium ?? 0;
   const rollCount = pos.roll_count ?? 0;
+  const contracts = Math.max(1, pos.option_contracts ?? 1);
 
   // Gate: never roll more than MAX_DEBIT_ROLLS times for a debit
   // (credit rolls are unlimited — that's the "infinite rolling" strategy)
@@ -173,12 +175,12 @@ async function evaluateAndRollPut(
   // ── Execute the roll ─────────────────────────────────────
 
   // 1. Close the current leg via IB buy-to-close
-  const ibCloseOldPut = await ibBuyToCloseOption(pos.ticker, 'P', pos.option_strike, pos.option_expiry, currentPremium);
+  const ibCloseOldPut = await ibBuyToCloseOption(pos.ticker, 'P', pos.option_strike, pos.option_expiry, currentPremium, contracts);
   if (!ibCloseOldPut) {
     return {
       rolled: false,
       reason: 'ib_close_failed',
-      logLine: `${pos.ticker}: IB buy-to-close failed for old put leg $${pos.option_strike}P — roll aborted`,
+      logLine: `${pos.ticker}: IB buy-to-close failed for old put leg $${pos.option_strike}P (${_lastBtcError ?? 'unknown'}) — roll aborted`,
     };
   }
   if (ibCloseOldPut.timedOut) {
@@ -190,7 +192,7 @@ async function evaluateAndRollPut(
     };
   }
   const rollClosePremium = ibCloseOldPut.avgFillPrice;
-  const pnl = (premiumCollected - rollClosePremium) * 100;
+  const pnl = (premiumCollected - rollClosePremium) * 100 * contracts;
 
   await recordTradeClose({
     tradeId: pos.id,
@@ -215,7 +217,7 @@ async function evaluateAndRollPut(
         right: 'P',
         strike: newStrike,
         expiry: newExpiry,
-        contracts: 1,
+        contracts,
         limitPrice: newPremium,
         account: getDefaultAccount() ?? undefined,
       });
@@ -232,17 +234,17 @@ async function evaluateAndRollPut(
     entry_price: stockPrice,
     fill_price: ibOrderId ? null : stockPrice,
     quantity: 1,
-    position_size: newStrike * 100,
+    position_size: newStrike * 100 * contracts,
     status: ibOrderId ? 'SUBMITTED' : 'FILLED',
     filled_at: ibOrderId ? null : new Date().toISOString(),
     opened_at: new Date().toISOString(),
     option_strike: newStrike,
     option_expiry: newExpiryISO,
     option_premium: newPremium,
-    option_contracts: 1,
+    option_contracts: contracts,
     option_delta: newPut.delta,
     option_prob_profit: newPut.probProfit,
-    option_capital_req: newStrike * 100,
+    option_capital_req: newStrike * 100 * contracts,
     option_annual_yield: newPut.annualYield,
     option_net_price: newStrike - newPremium,
     ib_order_id: ibOrderId,
@@ -277,18 +279,7 @@ async function getCurrentPremium(
   expiryISO: string,
   stockPrice: number,
 ): Promise<number | null> {
-  if (!isConnected()) return null;
-  // Request chain targeted at the position's exact strike by computing the delta
-  // for that strike and passing it as a hint. Fall back to bestPut if close enough.
-  const chain = await getOptionsChain(ticker, stockPrice);
-  if (!chain?.bestPut) return null;
-  // Use percentage-based tolerance (3% of strike) instead of flat ±$5.
-  // On a $300 stock, $5 = 1.7% — acceptable. On a $30 stock, $5 = 16.7% — wrong strike.
-  const tolerancePct = 0.03;
-  if (Math.abs(chain.bestPut.strike - strike) / strike <= tolerancePct) {
-    return chain.bestPut.mid;
-  }
-  return null;
+  return quoteHeldOption(ticker, 'P', strike, expiryISO, stockPrice);
 }
 
 async function getCurrentCallPremium(
@@ -297,14 +288,25 @@ async function getCurrentCallPremium(
   expiryISO: string,
   stockPrice: number,
 ): Promise<number | null> {
+  return quoteHeldOption(ticker, 'C', strike, expiryISO, stockPrice);
+}
+
+/**
+ * Value the exact contract we hold (strike + expiry). Bid/ask mid when IB quotes it,
+ * else IB's model price; null when neither is available (skip management this cycle).
+ */
+async function quoteHeldOption(
+  ticker: string,
+  right: 'P' | 'C',
+  strike: number,
+  expiryISO: string,
+  stockPrice: number,
+): Promise<number | null> {
   if (!isConnected()) return null;
-  const chain = await getOptionsChain(ticker, stockPrice);
-  if (!chain?.bestCall) return null;
-  const tolerancePct = 0.03;
-  if (Math.abs(chain.bestCall.strike - strike) / strike <= tolerancePct) {
-    return chain.bestCall.mid;
-  }
-  return null;
+  const q = await getOptionGreeksForContract(ticker, strike, expiryISO, right, stockPrice).catch(() => null);
+  if (!q) return null;
+  if (q.bid > 0 && q.ask > 0) return (q.bid + q.ask) / 2;
+  return q.modelPrice && q.modelPrice > 0 ? q.modelPrice : null;
 }
 
 /**
@@ -333,8 +335,10 @@ async function ibBuyToCloseOption(
   strike: number,
   expiryISO: string,
   currentPremium: number,
+  contracts = 1,
 ): Promise<IBCloseResult | null> {
-  if (!isConnected()) return null;
+  _lastBtcError = null;
+  if (!isConnected()) { _lastBtcError = 'IB disconnected'; return null; }
   const expiry = expiryISO.replace(/-/g, '');
   const buyLimit = Math.max(0.01, currentPremium * 1.05);
   try {
@@ -343,7 +347,7 @@ async function ibBuyToCloseOption(
       right,
       strike,
       expiry,
-      contracts: 1,
+      contracts: Math.max(1, contracts),
       limitPrice: buyLimit,
       action: 'BUY',
       account: getDefaultAccount() ?? undefined,
@@ -357,10 +361,14 @@ async function ibBuyToCloseOption(
     }
     return { timedOut: false, orderId: result.orderId, avgFillPrice: result.avgFillPrice, filledQty: result.filledQty };
   } catch (err) {
-    console.warn(`[Options Manager] IB buy-to-close FAILED for ${ticker} $${strike}${right}: ${err instanceof Error ? err.message : err}`);
+    _lastBtcError = err instanceof Error ? err.message : String(err);
+    console.warn(`[Options Manager] IB buy-to-close FAILED for ${ticker} $${strike}${right}: ${_lastBtcError}`);
     return null;
   }
 }
+
+/** IB's reason for the most recent failed ibBuyToCloseOption call (null after a success). */
+let _lastBtcError: string | null = null;
 
 /**
  * Stamp ib_close_order_id on a paper_trade after a GTC buy-to-close order is placed
@@ -566,6 +574,7 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
 
     const dte = daysUntil(pos.option_expiry);
     const premiumCollected = pos.option_premium ?? 0;
+    const contracts = Math.max(1, pos.option_contracts ?? 1);
 
     // ── Check 1: Expired (past expiry date) ──
     if (dte <= 0) {
@@ -713,7 +722,7 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
     if (currentPremium === null) continue;
 
     const profitCapturePct = Math.max(0, (1 - currentPremium / premiumCollected) * 100);
-    const pnl = (premiumCollected - currentPremium) * 100;
+    const pnl = (premiumCollected - currentPremium) * 100 * contracts;
 
     // Update live P&L on the trade
     await sb.from('paper_trades').update({ pnl }).eq('id', pos.id);
@@ -726,11 +735,11 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
     const stopLossMultiplierBreached = currentPremium > premiumCollected * stopLossMultiplier;
     const stockBelowStrike = stockPrice < pos.option_strike;
     if (stopLossMultiplierBreached && stockBelowStrike) {
-      const ibClose = await ibBuyToCloseOption(pos.ticker, 'P', pos.option_strike, pos.option_expiry, currentPremium);
+      const ibClose = await ibBuyToCloseOption(pos.ticker, 'P', pos.option_strike, pos.option_expiry, currentPremium, contracts);
       if (!ibClose) {
         persistEvent(pos.ticker, 'warning',
-          `⚠️ ${pos.ticker} $${pos.option_strike}P stop-loss triggered but IB buy-to-close failed — position left open for retry`,
-          { action: 'skipped', source: 'options', metadata: { reason: 'ib_close_failed', trigger: 'stop_loss', currentPremium, premiumCollected } }
+          `⚠️ ${pos.ticker} $${pos.option_strike}P stop-loss triggered but IB buy-to-close failed (${_lastBtcError ?? 'unknown'}) — position left open for retry`,
+          { action: 'skipped', source: 'options', metadata: { reason: 'ib_close_failed', ibError: _lastBtcError, trigger: 'stop_loss', currentPremium, premiumCollected } }
         );
         continue;
       }
@@ -739,7 +748,7 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
         continue;
       }
       const closePremium = ibClose.avgFillPrice;
-      const closePnl = (premiumCollected - closePremium) * 100;
+      const closePnl = (premiumCollected - closePremium) * 100 * contracts;
       const closeProfitPct = premiumCollected > 0 ? Math.max(0, (1 - closePremium / premiumCollected) * 100) : 0;
       const lossAmount = Math.abs(closePnl);
       await recordTradeClose({
@@ -772,11 +781,11 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
     const effectiveProfitClosePct = isGreenDay ? Math.min(profitClosePct, 35) : profitClosePct;
     const closeReason = (isGreenDay && effectiveProfitClosePct < profitClosePct) ? 'green_day_profit' : '50pct_profit';
     if (profitCapturePct >= effectiveProfitClosePct) {
-      const ibClose = await ibBuyToCloseOption(pos.ticker, 'P', pos.option_strike, pos.option_expiry, currentPremium);
+      const ibClose = await ibBuyToCloseOption(pos.ticker, 'P', pos.option_strike, pos.option_expiry, currentPremium, contracts);
       if (!ibClose) {
         persistEvent(pos.ticker, 'warning',
-          `⚠️ ${pos.ticker} $${pos.option_strike}P profit target hit but IB buy-to-close failed — position left open for retry`,
-          { action: 'skipped', source: 'options', metadata: { reason: 'ib_close_failed', trigger: '50pct_profit', currentPremium, premiumCollected } }
+          `⚠️ ${pos.ticker} $${pos.option_strike}P profit target hit but IB buy-to-close failed (${_lastBtcError ?? 'unknown'}) — position left open for retry`,
+          { action: 'skipped', source: 'options', metadata: { reason: 'ib_close_failed', ibError: _lastBtcError, trigger: '50pct_profit', currentPremium, premiumCollected } }
         );
         continue;
       }
@@ -785,7 +794,7 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
         continue;
       }
       const closePremium = ibClose.avgFillPrice;
-      const closePnl = (premiumCollected - closePremium) * 100;
+      const closePnl = (premiumCollected - closePremium) * 100 * contracts;
       const closeProfitPct = premiumCollected > 0 ? Math.max(0, (1 - closePremium / premiumCollected) * 100) : 0;
       await recordTradeClose({
         tradeId: pos.id,
@@ -842,15 +851,15 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
     // Winners: lock in profit. Losers within 1× premium: let theta work. Deep losers: try roll, then close.
     if (dte <= 21 && dte > 0) {
       const isWinner = pnl >= 0;
-      const premiumInDollars = premiumCollected * 100;
+      const premiumInDollars = premiumCollected * 100 * contracts;
       const isDeepLoser = pnl < 0 && Math.abs(pnl) > premiumInDollars;
 
       if (isWinner) {
-        const ibClose = await ibBuyToCloseOption(pos.ticker, 'P', pos.option_strike, pos.option_expiry, currentPremium);
+        const ibClose = await ibBuyToCloseOption(pos.ticker, 'P', pos.option_strike, pos.option_expiry, currentPremium, contracts);
         if (!ibClose) {
           persistEvent(pos.ticker, 'warning',
-            `⚠️ ${pos.ticker} $${pos.option_strike}P 21 DTE winner close triggered but IB buy-to-close failed — position left open for retry`,
-            { action: 'skipped', source: 'options', metadata: { reason: 'ib_close_failed', trigger: '21dte_profit', currentPremium, premiumCollected } }
+            `⚠️ ${pos.ticker} $${pos.option_strike}P 21 DTE winner close triggered but IB buy-to-close failed (${_lastBtcError ?? 'unknown'}) — position left open for retry`,
+            { action: 'skipped', source: 'options', metadata: { reason: 'ib_close_failed', ibError: _lastBtcError, trigger: '21dte_profit', currentPremium, premiumCollected } }
           );
           continue;
         }
@@ -859,7 +868,7 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
           continue;
         }
         const closePremium = ibClose.avgFillPrice;
-        const closePnl = (premiumCollected - closePremium) * 100;
+        const closePnl = (premiumCollected - closePremium) * 100 * contracts;
         const closeProfitPct = premiumCollected > 0 ? Math.max(0, (1 - closePremium / premiumCollected) * 100) : 0;
         const closeReason = '21dte_profit';
         await recordTradeClose({
@@ -902,11 +911,11 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
         }
 
         // Hard close deep loser — place IB buy-to-close first
-        const ibCloseDeep = await ibBuyToCloseOption(pos.ticker, 'P', pos.option_strike, pos.option_expiry, currentPremium);
+        const ibCloseDeep = await ibBuyToCloseOption(pos.ticker, 'P', pos.option_strike, pos.option_expiry, currentPremium, contracts);
         if (!ibCloseDeep) {
           persistEvent(pos.ticker, 'warning',
-            `⚠️ ${pos.ticker} $${pos.option_strike}P 21 DTE deep loser close triggered but IB buy-to-close failed — position left open for retry`,
-            { action: 'skipped', source: 'options', metadata: { reason: 'ib_close_failed', trigger: '21dte_close', currentPremium, premiumCollected } }
+            `⚠️ ${pos.ticker} $${pos.option_strike}P 21 DTE deep loser close triggered but IB buy-to-close failed (${_lastBtcError ?? 'unknown'}) — position left open for retry`,
+            { action: 'skipped', source: 'options', metadata: { reason: 'ib_close_failed', ibError: _lastBtcError, trigger: '21dte_close', currentPremium, premiumCollected } }
           );
           continue;
         }
@@ -915,7 +924,7 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
           continue;
         }
         const deepClosePremium = ibCloseDeep.avgFillPrice;
-        const deepClosePnl = (premiumCollected - deepClosePremium) * 100;
+        const deepClosePnl = (premiumCollected - deepClosePremium) * 100 * contracts;
         const deepCloseProfitPct = premiumCollected > 0 ? Math.max(0, (1 - deepClosePremium / premiumCollected) * 100) : 0;
         const closeReason = '21dte_close';
         await recordTradeClose({
@@ -945,11 +954,11 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
       // Between 21 DTE and 4 DTE we intentionally ride theta; the final 3 days carry
       // asymmetric assignment risk that outweighs the remaining theta left to capture.
       if (dte <= 3) {
-        const ibClose = await ibBuyToCloseOption(pos.ticker, 'P', pos.option_strike, pos.option_expiry, currentPremium);
+        const ibClose = await ibBuyToCloseOption(pos.ticker, 'P', pos.option_strike, pos.option_expiry, currentPremium, contracts);
         if (!ibClose) {
           persistEvent(pos.ticker, 'warning',
-            `⚠️ ${pos.ticker} $${pos.option_strike}P ≤3 DTE forced close triggered but IB buy-to-close failed — will retry next cycle`,
-            { action: 'skipped', source: 'options', metadata: { reason: 'ib_close_failed', trigger: '3dte_forced_close', currentPremium, premiumCollected, dte } }
+            `⚠️ ${pos.ticker} $${pos.option_strike}P ≤3 DTE forced close triggered but IB buy-to-close failed (${_lastBtcError ?? 'unknown'}) — will retry next cycle`,
+            { action: 'skipped', source: 'options', metadata: { reason: 'ib_close_failed', ibError: _lastBtcError, trigger: '3dte_forced_close', currentPremium, premiumCollected, dte } }
           );
           continue;
         }
@@ -958,7 +967,7 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
           continue;
         }
         const closePremium = ibClose.avgFillPrice;
-        const closePnl = (premiumCollected - closePremium) * 100;
+        const closePnl = (premiumCollected - closePremium) * 100 * contracts;
         const closeProfitPct = premiumCollected > 0 ? Math.max(0, (1 - closePremium / premiumCollected) * 100) : 0;
         await recordTradeClose({
           tradeId: pos.id,
@@ -1010,7 +1019,7 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
   // ── Process Covered Calls ─────────────────────────────────
   const { data: callData } = await sb
     .from('paper_trades')
-    .select('id, ticker, mode, option_strike, option_expiry, option_premium, option_capital_req, option_assigned, fill_price, status, ib_order_id, roll_count, rolled_from_id')
+    .select('id, ticker, mode, option_strike, option_expiry, option_premium, option_contracts, option_capital_req, option_assigned, fill_price, status, ib_order_id, ib_close_order_id, roll_count, rolled_from_id')
     .eq('mode', 'OPTIONS_CALL')
     .in('status', ['FILLED', 'PARTIAL']);
 
@@ -1019,6 +1028,7 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
 
     const dte = daysUntil(pos.option_expiry);
     const premiumCollected = pos.option_premium ?? 0;
+    const contracts = Math.max(1, pos.option_contracts ?? 1);
 
     // Check A: Expired — distinguish OTM (worthless, keep premium) vs ITM (called away)
     if (dte <= 0) {
@@ -1038,9 +1048,9 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
         // fill_price is the stock price at the time this covered-call record was created
         // (either the assignment price from the put, or spot price when manually queued).
         const acquisitionPrice = pos.fill_price ?? pos.option_strike;
-        const sharePnl = (pos.option_strike - acquisitionPrice) * 100;
-        const totalPnl = premiumCollected * 100 + sharePnl;
-        const totalPnlPct = acquisitionPrice > 0 ? (totalPnl / (acquisitionPrice * 100)) * 100 : 0;
+        const sharePnl = (pos.option_strike - acquisitionPrice) * 100 * contracts;
+        const totalPnl = premiumCollected * 100 * contracts + sharePnl;
+        const totalPnlPct = acquisitionPrice > 0 ? (totalPnl / (acquisitionPrice * 100 * contracts)) * 100 : 0;
         await recordTradeClose({
           tradeId: pos.id,
           closePrice: pos.option_strike,
@@ -1053,8 +1063,8 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
         });
         const shareLabel = sharePnl >= 0 ? `+$${sharePnl.toFixed(0)} shares` : `-$${Math.abs(sharePnl).toFixed(0)} shares`;
         persistEvent(pos.ticker, totalPnl >= 0 ? 'success' : 'warning',
-          `📤 ${pos.ticker} $${pos.option_strike} covered call expired ITM — called away at $${pos.option_strike} (premium $${(premiumCollected * 100).toFixed(0)} + ${shareLabel} = total $${totalPnl.toFixed(0)})`,
-          { action: 'closed', source: 'options', metadata: { reason: 'called_away', premium: premiumCollected * 100, sharePnl, totalPnl, acquisitionPrice, callStrike: pos.option_strike } }
+          `📤 ${pos.ticker} $${pos.option_strike} covered call expired ITM — called away at $${pos.option_strike} (premium $${(premiumCollected * 100 * contracts).toFixed(0)} + ${shareLabel} = total $${totalPnl.toFixed(0)})`,
+          { action: 'closed', source: 'options', metadata: { reason: 'called_away', premium: premiumCollected * 100 * contracts, sharePnl, totalPnl, acquisitionPrice, callStrike: pos.option_strike, contracts } }
         );
       } else {
         // OTM — stock stayed below call strike; keep full premium
@@ -1064,19 +1074,22 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
           closeReason: 'expired_worthless',
           status: 'CLOSED',
           accountType: 'paper',
-          overridePnl: premiumCollected * 100,
+          overridePnl: premiumCollected * 100 * contracts,
           overridePnlPct: (premiumCollected / pos.option_strike) * 100,
           overridePnlSource: 'ib_fill_calculated',
         });
         persistEvent(pos.ticker, 'success',
-          `✅ ${pos.ticker} $${pos.option_strike} covered call expired worthless (OTM) — kept $${(premiumCollected * 100).toFixed(0)} premium`,
-          { action: 'closed', source: 'options', metadata: { reason: 'expired_worthless', premium: premiumCollected * 100 } }
+          `✅ ${pos.ticker} $${pos.option_strike} covered call expired worthless (OTM) — kept $${(premiumCollected * 100 * contracts).toFixed(0)} premium`,
+          { action: 'closed', source: 'options', metadata: { reason: 'expired_worthless', premium: premiumCollected * 100 * contracts, contracts } }
         );
       }
       continue;
     }
 
     if (!isConnected()) continue;
+
+    // A GTC buy-to-close is already live — wait for its fill instead of stacking another order.
+    if (pos.ib_close_order_id) continue;
 
     let stockPrice: number | null = null;
     const ccQ = await finnhubFetch<{ c?: number }>(
@@ -1092,16 +1105,16 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
     const profitCapturePct = premiumCollected > 0
       ? Math.max(0, (1 - currentCallPremium / premiumCollected) * 100)
       : 0;
-    const pnl = (premiumCollected - currentCallPremium) * 100;
+    const pnl = (premiumCollected - currentCallPremium) * 100 * contracts;
     await sb.from('paper_trades').update({ pnl }).eq('id', pos.id);
 
     // Check B: Profit capture threshold — auto close when target % reached (same as puts)
     if (profitCapturePct >= profitClosePct) {
-      const ibCloseCall = await ibBuyToCloseOption(pos.ticker, 'C', pos.option_strike, pos.option_expiry, currentCallPremium);
+      const ibCloseCall = await ibBuyToCloseOption(pos.ticker, 'C', pos.option_strike, pos.option_expiry, currentCallPremium, contracts);
       if (!ibCloseCall) {
         persistEvent(pos.ticker, 'warning',
-          `⚠️ ${pos.ticker} $${pos.option_strike}C profit target hit but IB buy-to-close failed — position left open for retry`,
-          { action: 'skipped', source: 'options', metadata: { reason: 'ib_close_failed', trigger: '50pct_profit', currentCallPremium, premiumCollected } }
+          `⚠️ ${pos.ticker} $${pos.option_strike}C profit target hit but IB buy-to-close failed (${_lastBtcError ?? 'unknown'}) — position left open for retry`,
+          { action: 'skipped', source: 'options', metadata: { reason: 'ib_close_failed', ibError: _lastBtcError, trigger: '50pct_profit', currentCallPremium, premiumCollected } }
         );
         continue;
       }
@@ -1110,7 +1123,7 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
         continue;
       }
       const callClosePremium = ibCloseCall.avgFillPrice;
-      const callClosePnl = (premiumCollected - callClosePremium) * 100;
+      const callClosePnl = (premiumCollected - callClosePremium) * 100 * contracts;
       const callCloseProfitPct = premiumCollected > 0 ? Math.max(0, (1 - callClosePremium / premiumCollected) * 100) : 0;
       await recordTradeClose({
         tradeId: pos.id,
@@ -1136,11 +1149,11 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
     // Mirrors the put 21 DTE rule: free up capital once theta has done most of its work
     // and the remaining time value isn't worth the assignment risk into expiry.
     if (dte <= 21 && stockPrice < pos.option_strike * 0.90) {
-      const ibCloseCall21 = await ibBuyToCloseOption(pos.ticker, 'C', pos.option_strike, pos.option_expiry, currentCallPremium);
+      const ibCloseCall21 = await ibBuyToCloseOption(pos.ticker, 'C', pos.option_strike, pos.option_expiry, currentCallPremium, contracts);
       if (!ibCloseCall21) {
         persistEvent(pos.ticker, 'warning',
-          `⚠️ ${pos.ticker} $${pos.option_strike}C 21 DTE close triggered but IB buy-to-close failed — position left open for retry`,
-          { action: 'skipped', source: 'options', metadata: { reason: 'ib_close_failed', trigger: '21dte_close', currentCallPremium, premiumCollected } }
+          `⚠️ ${pos.ticker} $${pos.option_strike}C 21 DTE close triggered but IB buy-to-close failed (${_lastBtcError ?? 'unknown'}) — position left open for retry`,
+          { action: 'skipped', source: 'options', metadata: { reason: 'ib_close_failed', ibError: _lastBtcError, trigger: '21dte_close', currentCallPremium, premiumCollected } }
         );
         continue;
       }
@@ -1149,7 +1162,7 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
         continue;
       }
       const call21ClosePremium = ibCloseCall21.avgFillPrice;
-      const call21ClosePnl = (premiumCollected - call21ClosePremium) * 100;
+      const call21ClosePnl = (premiumCollected - call21ClosePremium) * 100 * contracts;
       const call21CloseProfitPct = premiumCollected > 0 ? Math.max(0, (1 - call21ClosePremium / premiumCollected) * 100) : 0;
       await recordTradeClose({
         tradeId: pos.id,
@@ -1174,11 +1187,11 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
     // At 2× collected we've lost as much in the buyback as we originally collected — cut it.
     const callStopMultiplier = 2.0;
     if (currentCallPremium > premiumCollected * callStopMultiplier && stockPrice > pos.option_strike) {
-      const ibCloseCallStop = await ibBuyToCloseOption(pos.ticker, 'C', pos.option_strike, pos.option_expiry, currentCallPremium);
+      const ibCloseCallStop = await ibBuyToCloseOption(pos.ticker, 'C', pos.option_strike, pos.option_expiry, currentCallPremium, contracts);
       if (!ibCloseCallStop) {
         persistEvent(pos.ticker, 'warning',
-          `⚠️ ${pos.ticker} $${pos.option_strike}C stop-loss triggered but IB buy-to-close failed — position left open for retry`,
-          { action: 'skipped', source: 'options', metadata: { reason: 'ib_close_failed', trigger: 'call_stop', currentCallPremium, premiumCollected } }
+          `⚠️ ${pos.ticker} $${pos.option_strike}C stop-loss triggered but IB buy-to-close failed (${_lastBtcError ?? 'unknown'}) — position left open for retry`,
+          { action: 'skipped', source: 'options', metadata: { reason: 'ib_close_failed', ibError: _lastBtcError, trigger: 'call_stop', currentCallPremium, premiumCollected } }
         );
         continue;
       }
@@ -1187,7 +1200,7 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
         continue;
       }
       const callStopClosePremium = ibCloseCallStop.avgFillPrice;
-      const callStopClosePnl = (premiumCollected - callStopClosePremium) * 100;
+      const callStopClosePnl = (premiumCollected - callStopClosePremium) * 100 * contracts;
       const callStopCloseProfitPct = premiumCollected > 0 ? Math.max(0, (1 - callStopClosePremium / premiumCollected) * 100) : 0;
       await recordTradeClose({
         tradeId: pos.id,
@@ -1259,6 +1272,7 @@ async function evaluateAndRollCall(
   const sb = getSupabase();
   const premiumCollected = pos.option_premium ?? 0;
   const rollCount = pos.roll_count ?? 0;
+  const contracts = Math.max(1, pos.option_contracts ?? 1);
 
   // Fetch next month's chain at 20-delta call — must be ABOVE current call strike
   // (rolling up, not sideways) to give the stock room to recover
@@ -1319,12 +1333,12 @@ async function evaluateAndRollCall(
   // ── Execute the roll ─────────────────────────────────────
 
   // 1. Close current call leg via IB buy-to-close
-  const ibCloseOldCall = await ibBuyToCloseOption(pos.ticker, 'C', pos.option_strike, pos.option_expiry, currentCallPremium);
+  const ibCloseOldCall = await ibBuyToCloseOption(pos.ticker, 'C', pos.option_strike, pos.option_expiry, currentCallPremium, contracts);
   if (!ibCloseOldCall) {
     return {
       rolled: false,
       reason: 'ib_close_failed',
-      logLine: `${pos.ticker}: IB buy-to-close failed for old call leg $${pos.option_strike}C — roll aborted`,
+      logLine: `${pos.ticker}: IB buy-to-close failed for old call leg $${pos.option_strike}C (${_lastBtcError ?? 'unknown'}) — roll aborted`,
     };
   }
   if (ibCloseOldCall.timedOut) {
@@ -1336,7 +1350,7 @@ async function evaluateAndRollCall(
     };
   }
   const rollCallClosePremium = ibCloseOldCall.avgFillPrice;
-  const pnl = (premiumCollected - rollCallClosePremium) * 100;
+  const pnl = (premiumCollected - rollCallClosePremium) * 100 * contracts;
 
   await recordTradeClose({
     tradeId: pos.id,
@@ -1361,7 +1375,7 @@ async function evaluateAndRollCall(
         right: 'C',
         strike: newStrike,
         expiry: newExpiry,
-        contracts: 1,
+        contracts,
         limitPrice: newPremium,
         account: getDefaultAccount() ?? undefined,
       });
@@ -1378,14 +1392,14 @@ async function evaluateAndRollCall(
     entry_price: stockPrice,
     fill_price: ibOrderId ? null : stockPrice,
     quantity: 1,
-    position_size: stockPrice * 100,
+    position_size: stockPrice * 100 * contracts,
     status: ibOrderId ? 'SUBMITTED' : 'FILLED',
     filled_at: ibOrderId ? null : new Date().toISOString(),
     opened_at: new Date().toISOString(),
     option_strike: newStrike,
     option_expiry: newExpiryISO,
     option_premium: newPremium,
-    option_contracts: 1,
+    option_contracts: contracts,
     option_delta: newCall.delta,
     option_prob_profit: newCall.probProfit,
     option_capital_req: capital,
@@ -1467,6 +1481,14 @@ export async function handleAssignment(positionId: string): Promise<void> {
   });
 }
 
+/** Minimum covered-call mid ($/share) worth selling. */
+const MIN_CC_PREMIUM = 0.10;
+const CC_RETRY_COOLDOWN_MS = 60 * 60 * 1000;
+/** Per-ticker earliest retry after an IB rejection — stops re-sending a bad order every cycle. */
+const _ccRetryAfter = new Map<string, number>();
+/** Unfilled wheel covered calls older than this are cancelled and re-priced from a fresh quote. */
+const STALE_CC_MS = 24 * 60 * 60 * 1000;
+
 /**
  * Sell a covered call against shares acquired via put assignment.
  *
@@ -1479,8 +1501,8 @@ export async function handleAssignment(positionId: string): Promise<void> {
  * EOD paper-only auto-discard sweep). If IB is disconnected or no chain premium
  * is available, it DEFERS (no paper-only row) so a later cycle can retry.
  *
- * Strike uses the three-guard rule (SMB Capital "deadly mistake"): never sell a
- * call below the share cost basis — max(costBasis, 10% OTM floor, 20-delta strike).
+ * Strike: the lowest LISTED strike ≥ max(cost basis, 2% OTM) with delta ≤ 0.30 at a real
+ * ~45 DTE expiry (SMB Capital "deadly mistake": never sell a call below cost basis).
  */
 export async function ensureCoveredCallForAssignedShares(params: {
   ticker: string;
@@ -1516,30 +1538,59 @@ export async function ensureCoveredCallForAssignedShares(params: {
     return { placed: false, reason: 'no_stock_price' };
   }
 
-  // 20-delta, ~45 DTE call from the chain (conservative bid premium).
-  const ccExpiry = new Date(Date.now() + 45 * 24 * 60 * 60 * 1000);
-  const ccExpiryISO = ccExpiry.toISOString().slice(0, 10);
-  let ccPremium = 0;
-  let ccStrikeFromChain: number | null = null;
-  try {
-    const ccChain = await getOptionsChain(ticker, stockPrice, null, 0.20, 45);
-    if (ccChain?.bestCall) {
-      ccStrikeFromChain = ccChain.bestCall.strike;
-      ccPremium = ccChain.bestCall.bid;
-    }
-  } catch { /* defer below */ }
+  const retryAt = _ccRetryAfter.get(ticker) ?? 0;
+  if (Date.now() < retryAt) return { placed: false, reason: 'cooldown_after_failure' };
 
-  // No tradeable premium → defer; do NOT insert a paper-only row (it would be
-  // auto-discarded at EOD and never actually protect the shares).
-  if (!ccPremium || ccPremium <= 0) {
-    return { placed: false, reason: 'no_chain_premium' };
+  // A stale call we cancelled must be confirmed dead in IB before re-selling — if the
+  // cancel lost a race with a fill, a second call would leave the shares short a naked call.
+  const { data: repriced } = await sb
+    .from('paper_trades')
+    .select('id, ib_order_id')
+    .eq('ticker', ticker)
+    .eq('mode', 'OPTIONS_CALL')
+    .eq('status', 'CANCELLED')
+    .eq('close_reason', 'cc_unfilled_repriced')
+    .gte('closed_at', new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString());
+  if (repriced?.length) {
+    let openIds: Set<number>;
+    try {
+      openIds = new Set((await requestOpenOrders()).map(o => o.orderId));
+    } catch {
+      return { placed: false, reason: 'cancel_unverified' };
+    }
+    for (const r of repriced as Array<{ id: string; ib_order_id: string | null }>) {
+      const oid = Number(r.ib_order_id);
+      if (!Number.isFinite(oid)) continue;
+      if (openIds.has(oid)) return { placed: false, reason: 'cancel_pending' };
+      const { data: fills } = await sb.from('ib_fills').select('fill_price').eq('order_id', oid).limit(1);
+      if (fills?.length) {
+        await sb.from('paper_trades')
+          .update({ status: 'FILLED', close_reason: null, closed_at: null, fill_price: (fills[0] as { fill_price: number }).fill_price })
+          .eq('id', r.id);
+        persistEvent(ticker, 'warning',
+          `${ticker} covered call #${oid} filled before its stale-cancel took effect — restored as FILLED, not re-selling`,
+          { action: 'skipped', source: 'options', metadata: { reason: 'cc_cancel_lost_race', ibOrderId: oid } }
+        );
+        return { placed: false, reason: 'already_covered' };
+      }
+    }
   }
 
-  // Three-guard strike: never below cost basis; at least 10% OTM; honor 20-delta.
-  const minCcStrikeFloor = stockPrice * 1.10;
-  const rawCcStrike = Math.max(acquisitionPrice, minCcStrikeFloor, ccStrikeFromChain ?? minCcStrikeFloor);
-  const ccStrike = Math.round(rawCcStrike * 4) / 4;
-  const inCostBasisProtectionMode = rawCcStrike <= acquisitionPrice * 1.005;
+  // A listed call (real IB expiry + strike) ~45 DTE, ≤30-delta, never below the share cost
+  // basis, priced from IB's own quote. Selling below cost basis would lock in the loss.
+  const cc = await findCoveredCallContract(ticker, stockPrice, acquisitionPrice, 45, 0.30).catch(() => null);
+  if (!cc) {
+    // No quote (after hours) or nothing listed above cost basis → defer; do NOT insert a
+    // paper-only row (it would be auto-discarded at EOD and never protect the shares).
+    return { placed: false, reason: 'no_listed_call_quote' };
+  }
+  const ccPremium = Math.round(((cc.bid + cc.ask) / 2) * 100) / 100;
+  if (ccPremium < MIN_CC_PREMIUM) {
+    return { placed: false, reason: `premium_below_min:${ccPremium.toFixed(2)}` };
+  }
+  const ccStrike = cc.strike;
+  const ccExpiryISO = `${cc.expiry.slice(0, 4)}-${cc.expiry.slice(4, 6)}-${cc.expiry.slice(6, 8)}`;
+  const inCostBasisProtectionMode = ccStrike <= acquisitionPrice * 1.02;
 
   // Place the real IB order (SELL to open). Multi-day expiry → rests as GTC LMT.
   let ibOrderId: number | null = null;
@@ -1549,7 +1600,7 @@ export async function ensureCoveredCallForAssignedShares(params: {
       symbol: ticker,
       right: 'C',
       strike: ccStrike,
-      expiry: ccExpiryISO.replace(/-/g, ''),
+      expiry: cc.expiry,
       contracts,
       limitPrice: ccPremium,
       action: 'SELL',
@@ -1558,9 +1609,16 @@ export async function ensureCoveredCallForAssignedShares(params: {
     ibOrderId = r.orderId;
     timedOut = r.timedOut ?? false;
   } catch (err) {
-    console.warn(`[Options Manager] Covered-call IB order failed for ${ticker} $${ccStrike}C: ${err instanceof Error ? err.message : err}`);
+    const msg = err instanceof Error ? err.message : String(err);
+    _ccRetryAfter.set(ticker, Date.now() + CC_RETRY_COOLDOWN_MS);
+    console.warn(`[Options Manager] Covered-call IB order failed for ${ticker} $${ccStrike}C ${cc.expiry}: ${msg}`);
+    persistEvent(ticker, 'warning',
+      `⚠️ ${ticker} covered call ${contracts}x $${ccStrike}C ${ccExpiryISO} @ $${ccPremium.toFixed(2)} rejected by IB (${msg}) — retrying in 1h`,
+      { action: 'failed', source: 'options', metadata: { reason: 'cc_order_failed', ibError: msg, ccStrike, ccExpiry: ccExpiryISO, ccPremium } }
+    );
     return { placed: false, reason: 'ib_order_failed' };
   }
+  _ccRetryAfter.delete(ticker);
 
   await sb.from('paper_trades').insert({
     ticker,
@@ -1605,6 +1663,7 @@ export async function reconcileAssignedWheelShares(): Promise<{ covered: string[
   if (!isConnected()) return { covered };
 
   const sb = getSupabase();
+  await cancelStaleWheelCoveredCalls();
 
   let ibPositions: Awaited<ReturnType<typeof requestPositions>>;
   try {
@@ -1673,6 +1732,55 @@ export async function reconcileAssignedWheelShares(): Promise<{ covered: string[
   }
 
   return { covered };
+}
+
+/**
+ * Cancel wheel covered calls that have rested unfilled for > STALE_CC_MS so the next
+ * reconcile re-sells them from a fresh quote (AMD $510C @ $78.50 sat unfilled for a week).
+ * Only orders confirmed open in IB are touched; anything with fills is left to the trigger.
+ */
+async function cancelStaleWheelCoveredCalls(): Promise<void> {
+  const sb = getSupabase();
+  const cutoff = new Date(Date.now() - STALE_CC_MS).toISOString();
+  const { data: stale } = await sb
+    .from('paper_trades')
+    .select('id, ticker, ib_order_id, option_strike, option_expiry, option_premium')
+    .eq('mode', 'OPTIONS_CALL')
+    .eq('status', 'SUBMITTED')
+    .eq('scanner_reason', WHEEL_ASSIGNMENT_CC_REASON)
+    .not('ib_order_id', 'is', null)
+    .lt('opened_at', cutoff);
+  if (!stale?.length) return;
+
+  let openIds: Set<number>;
+  try {
+    openIds = new Set((await requestOpenOrders()).map(o => o.orderId));
+  } catch {
+    return;
+  }
+
+  for (const row of stale as Array<{ id: string; ticker: string; ib_order_id: string; option_strike: number; option_expiry: string; option_premium: number | null }>) {
+    const orderId = Number(row.ib_order_id);
+    if (!Number.isFinite(orderId) || !openIds.has(orderId)) continue;
+    const { data: fills } = await sb.from('ib_fills').select('order_id').eq('order_id', orderId).limit(1);
+    if (fills?.length) continue;
+    try {
+      cancelOrder(orderId);
+    } catch (err) {
+      console.warn(`[WheelReconcile] ${row.ticker}: cancel of stale covered call #${orderId} failed: ${err instanceof Error ? err.message : err}`);
+      continue;
+    }
+    await sb.from('paper_trades')
+      .update({ status: 'CANCELLED', close_reason: 'cc_unfilled_repriced', closed_at: new Date().toISOString() })
+      .eq('id', row.id)
+      .eq('status', 'SUBMITTED');
+    // Give IB time to confirm the cancel before a replacement is sold against the same shares.
+    _ccRetryAfter.set(row.ticker, Date.now() + 10 * 60 * 1000);
+    persistEvent(row.ticker, 'info',
+      `♻️ ${row.ticker} $${row.option_strike}C ${row.option_expiry} covered call unfilled for >24h @ $${(row.option_premium ?? 0).toFixed(2)} — cancelled #${orderId}, will re-sell from a fresh quote`,
+      { action: 'cancelled', source: 'options', metadata: { reason: 'cc_unfilled_repriced', ibOrderId: orderId } }
+    );
+  }
 }
 
 /**

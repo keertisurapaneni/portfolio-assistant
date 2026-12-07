@@ -44,6 +44,7 @@ export interface OptionGreeks {
   vega: number;
   probProfit: number;     // % probability of expiring OTM (abs(delta) subtracted from 1)
   annualYield: number;    // (mid / strike) * (365 / daysToExpiry) * 100
+  modelPrice?: number;    // IB model option price (tickOptionComputation) — used when no bid/ask
 }
 
 export interface OptionsChainSummary {
@@ -340,7 +341,7 @@ export async function getOptionGreeksForContract(
       const emitter = ib as unknown as NodeJS.EventEmitter;
       let resolved = false;
       let bidPrice = -1, askPrice = -1;
-      let impliedVol = 0, delta = 0, theta = 0, gamma = 0, vega = 0;
+      let impliedVol = 0, delta = 0, theta = 0, gamma = 0, vega = 0, modelPrice = 0;
 
       // tradingClass intentionally omitted — hardcoding symbol-as-class causes
       // code-200 for tickers where IB's class differs (same rule as placeOptionsOrder).
@@ -368,7 +369,9 @@ export async function getOptionGreeksForContract(
       }
 
       function buildResult(): OptionGreeks {
-        const mid = bidPrice >= 0 && askPrice >= 0 ? (bidPrice + askPrice) / 2 : Math.max(bidPrice, askPrice, 0);
+        const mid = bidPrice > 0 && askPrice > 0 ? (bidPrice + askPrice) / 2
+          : modelPrice > 0 ? modelPrice
+          : Math.max(bidPrice, askPrice, 0);
         const realisticMid = Math.max(mid - 0.05, 0.01);
         const dte = daysToExpiry(expiryYmd);
         const annualYield = dte > 0 ? (realisticMid / strike) * (365 / dte) * 100 : 0;
@@ -388,6 +391,7 @@ export async function getOptionGreeksForContract(
           vega,
           probProfit,
           annualYield,
+          ...(modelPrice > 0 ? { modelPrice } : {}),
         };
       }
 
@@ -402,14 +406,16 @@ export async function getOptionGreeksForContract(
       // Centralized per-request error routing (handles code 200 "no security definition")
       registerReqErrorCallback(reqId, () => finish(null));
 
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const greeksHandler = (tickerId: number, _tickType: number, _tickAttrib: number, iv: number, d: number, _optPrice: number, _pvDiv: number, g: number, v: number, t: number, _undPrice: number) => {
+      // @stoqey/ib 1.5.x emits (reqId, field, iv, delta, optPrice, pvDividend, gamma, vega, theta, undPrice)
+      // — there is no tickAttrib argument. Unset values arrive as undefined or IB sentinels.
+      const greeksHandler = (tickerId: number, _field: number, iv?: number, d?: number, optPrice?: number, _pvDiv?: number, g?: number, v?: number, t?: number) => {
         if (tickerId !== reqId) return;
         if (iv && iv > 0 && iv < 5) impliedVol = iv;
         if (d && d !== 0 && Math.abs(d) <= 1) delta = d;
-        if (t && t !== 0) theta = t;
-        if (g && g !== 0) gamma = g;
-        if (v && v !== 0) vega = v;
+        if (optPrice && optPrice > 0 && optPrice < 1e6) modelPrice = optPrice;
+        if (t && Math.abs(t) < 1e6) theta = t;
+        if (g && Math.abs(g) < 1e6) gamma = g;
+        if (v && Math.abs(v) < 1e6) vega = v;
 
         if (!resolved && impliedVol > 0 && delta !== 0 && bidPrice >= 0 && askPrice >= 0) {
           finish(buildResult());
@@ -418,8 +424,9 @@ export async function getOptionGreeksForContract(
 
       const priceHandler = (tickerId: number, tickType: number, price: number) => {
         if (tickerId !== reqId) return;
-        if (tickType === 1) bidPrice = price;
-        if (tickType === 2) askPrice = price;
+        // 1/2 = live bid/ask; 66/67 = delayed bid/ask (paper account has no options subscription)
+        if (tickType === 1 || tickType === 66) bidPrice = price;
+        if (tickType === 2 || tickType === 67) askPrice = price;
       };
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -710,6 +717,37 @@ export async function getBestPutOpportunity(
 ): Promise<OptionGreeks | null> {
   const chain = await getOptionsChain(symbol, underlyingPrice, storedIvRank);
   return chain?.bestPut ?? null;
+}
+
+/**
+ * Pick a listed covered call: a real IB expiry near `targetDte`, the lowest listed strike
+ * ≥ `minStrike` (and ≥ 2% OTM) whose delta is ≤ `maxDelta`, priced from IB's quote.
+ * Returns null when IB has no quote (e.g. after hours) — callers should defer, never guess.
+ */
+export async function findCoveredCallContract(
+  symbol: string,
+  underlyingPrice: number,
+  minStrike: number,
+  targetDte = 45,
+  maxDelta = 0.30,
+): Promise<OptionGreeks | null> {
+  if (!isConnected()) return null;
+  const contractInfo = await getContractInfoCached(symbol);
+  if (!contractInfo) return null;
+  const params = await getOptionChainParams(contractInfo.conId, symbol);
+  if (!params || params.expirations.length === 0) return null;
+  const expiry = pickBestExpiryForDte(params.expirations, targetDte);
+  if (!expiry) return null;
+
+  const floor = Math.max(minStrike, underlyingPrice * 1.02);
+  const candidates = params.strikes.filter(s => s >= floor).sort((a, b) => a - b).slice(0, 6);
+  for (const strike of candidates) {
+    const q = await getOptionGreeksForContract(symbol, strike, expiry, 'C', underlyingPrice);
+    if (!q || q.bid <= 0 || q.ask <= 0) continue;   // not listed for this expiry, or no quote
+    if (q.delta > maxDelta) continue;
+    return q;
+  }
+  return null;
 }
 
 // ── Credit Spread Strike Finder ──────────────────────────
