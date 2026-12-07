@@ -18,6 +18,8 @@ import {
   getClosedCreditSpreads,
   getOpenScalpTrades,
   getClosedScalpTrades,
+  getAssignedSharesSummary,
+  type AssignedSharesSummary,
   type TickerQuote,
   type WatchlistTicker,
   type OpenOptionsPosition,
@@ -963,6 +965,7 @@ function StatsHeader({
   openPrices,
   openSpreads,
   closedSpreads,
+  assignedShares,
 }: {
   stats: OptionsMonthlyStats;
   deployed: number;
@@ -971,6 +974,7 @@ function StatsHeader({
   openPrices: Map<string, TickerQuote>;
   openSpreads: CreditSpreadPosition[];
   closedSpreads: CreditSpreadPosition[];
+  assignedShares: AssignedSharesSummary | null;
 }) {
   // Unrealized P&L across all open positions (negative = premium moved against us)
   const totalUnrealizedPnl = openPositions.reduce((s, p) => s + (p.pnl ?? 0), 0);
@@ -1077,6 +1081,29 @@ function StatsHeader({
                 · {openSpreads.length} open {fmtUsd(spreadUnrealizedPnl, 0, true)} unrealized
               </span>
             )}
+          </div>
+        )}
+
+        {/* Assigned shares — where an assigned put's result actually lives (put row is booked at $0) */}
+        {assignedShares && assignedShares.holdings.length > 0 && (
+          <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-1.5 space-y-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-[10px] font-semibold text-amber-800">📌 Assigned shares (IB, unrealized)</span>
+              <span className={cn('text-[10px] font-bold', assignedShares.unrealizedPnl >= 0 ? 'text-emerald-700' : 'text-red-600')}>
+                {fmtUsd(assignedShares.unrealizedPnl, 0, true)}
+              </span>
+              <span className="text-[9px] text-amber-700">
+                {assignedShares.holdings.length} name{assignedShares.holdings.length !== 1 ? 's' : ''} · cost {fmtUsd(assignedShares.costBasis, 0)} → now {fmtUsd(assignedShares.marketValue, 0)}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-x-2 gap-y-0.5">
+              {assignedShares.holdings.map(h => (
+                <span key={h.ticker} className="text-[9px] text-amber-800">
+                  {h.ticker} {h.shares} @ {fmtUsd(h.avgCost, 2)}{' '}
+                  <span className={h.unrealizedPnl >= 0 ? 'text-emerald-700' : 'text-red-600'}>{fmtUsd(h.unrealizedPnl, 0, true)}</span>
+                </span>
+              ))}
+            </div>
           </div>
         )}
 
@@ -1573,6 +1600,7 @@ export function OptionsTab() {
   const [closedPositions, setClosedPositions] = useState<OpenOptionsPosition[]>([]);
   const [watchlist, setWatchlist] = useState<WatchlistTicker[]>([]);
   const [stats, setStats] = useState<OptionsMonthlyStats | null>(null);
+  const [assignedShares, setAssignedShares] = useState<AssignedSharesSummary | null>(null);
   const [activityLog, setActivityLog] = useState<OptionsActivityEvent[]>([]);
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
@@ -1604,6 +1632,7 @@ export function OptionsTab() {
 
   const load = useCallback(async () => {
     setLoading(true);
+    getAssignedSharesSummary().then(setAssignedShares).catch(() => setAssignedShares(null));
     try {
       const [openPos, closedPos, wl, monthStats, log, openSpr, closedSpr, openSc, closedSc] = await Promise.all([
         getOpenOptionsPositions(),
@@ -1907,7 +1936,7 @@ export function OptionsTab() {
 
       {/* Stats Header — income progress + budget meter */}
       {stats && (
-        <StatsHeader stats={stats} deployed={deployed} maxAllocation={maxAllocation} openPositions={openPositions} openPrices={openPrices} openSpreads={openSpreads} closedSpreads={closedSpreads} />
+        <StatsHeader stats={stats} deployed={deployed} maxAllocation={maxAllocation} openPositions={openPositions} openPrices={openPrices} openSpreads={openSpreads} closedSpreads={closedSpreads} assignedShares={assignedShares} />
       )}
 
       {/* Section Tabs */}

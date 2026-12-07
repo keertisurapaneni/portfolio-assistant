@@ -5,6 +5,7 @@
 
 import { createClient } from '@supabase/supabase-js';
 import { CLOSED_STATUSES } from '../../../shared/trade-status-sets.ts';
+import { getPositions } from './ibClient';
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string;
 const supabaseKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
@@ -293,6 +294,76 @@ export async function getClosedOptionsPositions(limit = 50): Promise<OpenOptions
     .limit(limit);
   if (error) throw error;
   return (data ?? []) as OpenOptionsPosition[];
+}
+
+// ── Assigned Shares (wheel) ───────────────────────────────
+
+export interface AssignedShareHolding {
+  ticker: string;
+  shares: number;
+  avgCost: number;      // IB cost basis — already net of the put premium collected
+  mktPrice: number;
+  unrealizedPnl: number;
+}
+
+export interface AssignedSharesSummary {
+  holdings: AssignedShareHolding[];
+  costBasis: number;
+  marketValue: number;
+  unrealizedPnl: number;
+}
+
+/**
+ * Shares we hold because a sold put was assigned, valued from IB positions.
+ * Assigned puts are booked at $0 P&L (IB folds the premium into the share cost basis),
+ * so this is where the result of an assignment actually shows up.
+ * Returns null when IB is unreachable.
+ */
+export async function getAssignedSharesSummary(): Promise<AssignedSharesSummary | null> {
+  const since = new Date(Date.now() - 180 * 24 * 60 * 60 * 1000).toISOString();
+  const [{ data: assigned }, { data: trackedLongs }] = await Promise.all([
+    supabase
+      .from('paper_trades')
+      .select('ticker')
+      .eq('mode', 'OPTIONS_PUT')
+      .eq('close_reason', 'assigned')
+      .gte('closed_at', since),
+    supabase
+      .from('paper_trades')
+      .select('ticker')
+      .eq('signal', 'BUY')
+      .in('mode', ['LONG_TERM', 'SWING_TRADE', 'DAY_TRADE', 'DAY_PENNY'])
+      .in('status', ['FILLED', 'PARTIAL', 'SUBMITTED']),
+  ]);
+  const assignedTickers = new Set((assigned ?? []).map((r: { ticker: string }) => r.ticker.toUpperCase()));
+  // Same rule as the backend wheel reconcile: a ticker also held by a stock strategy isn't wheel shares.
+  for (const r of trackedLongs ?? []) assignedTickers.delete((r as { ticker: string }).ticker.toUpperCase());
+  if (assignedTickers.size === 0) return { holdings: [], costBasis: 0, marketValue: 0, unrealizedPnl: 0 };
+
+  let positions;
+  try {
+    positions = await getPositions('');
+  } catch {
+    return null;
+  }
+
+  const holdings: AssignedShareHolding[] = (positions ?? [])
+    .filter(p => (p.secType ?? 'STK') === 'STK' && p.position > 0 && assignedTickers.has(p.contractDesc.toUpperCase()))
+    .map(p => ({
+      ticker: p.contractDesc.toUpperCase(),
+      shares: p.position,
+      avgCost: p.avgCost,
+      mktPrice: p.mktPrice,
+      unrealizedPnl: (p.mktPrice - p.avgCost) * p.position,
+    }))
+    .sort((a, b) => a.unrealizedPnl - b.unrealizedPnl);
+
+  return {
+    holdings,
+    costBasis: holdings.reduce((s, h) => s + h.avgCost * h.shares, 0),
+    marketValue: holdings.reduce((s, h) => s + h.mktPrice * h.shares, 0),
+    unrealizedPnl: holdings.reduce((s, h) => s + h.unrealizedPnl, 0),
+  };
 }
 
 // ── Monthly Stats ─────────────────────────────────────────
