@@ -80,6 +80,31 @@ ORB event logged before each order. R = P&L ÷ planned risk, capped to [−3, 5]
 - **Avoid afternoons — not supported** (13 trades, 69%, +$1,265).
 - Pre-breakout entries are still the best bucket, but most of their P&L came in the first half.
 
+## Scaling to the $1M paper account (same day, evening)
+
+The edge is per-R; dollars come from size. 90 day trades Jun 17 – Dec 7: +92R (~15R/month,
+every month positive), max drawdown 6.7R, worst losing streak 4, worst day −6.5R.
+
+| Setting | Before | After | Where |
+|---|---|---|---|
+| Risk per day trade | $200 | $2,500 (0.25%) | `shared/config-defaults.ts` |
+| Max day-trade position | $50K | $250K | `shared/config-defaults.ts` |
+| Day-trade daily loss stop | $1,000 | $7,500 (3R) | `shared/config-defaults.ts` |
+| `max_position_pct` (per-order check) | 5% | 25% | `auto_trader_config` row |
+| `max_daily_deployment` (cumulative, never decremented) | $100K | $1.5M | `auto_trader_config` row |
+| `max_total_allocation` | $550K | $1.3M | `auto_trader_config` row |
+
+Unchanged on purpose: `max_sector_pct` 30% ($300K — stops two correlated tech day trades
+stacking), the Kelly / VIX / drawdown / streak / win-rate risk multipliers, confidence ≥ 8.
+IB: $1.01M net liq, $3.59M buying power; a 350-share (~$240K) SPY limit order was accepted.
+
+Expected at the historical rate: ~15R × $2,500 ≈ $37K/month; plan for a ~13R (−$34K) drawdown.
+ETFs hit the $250K cap first (0.75% stops), so they risk ~$1,900. Paper fills ignore market
+impact, so results in less liquid names (RKLB, HOOD) will look better than real money would.
+
+Side effects of raising `max_total_allocation`: the options wheel uses it as its capital budget
+(its monthly loss cap = 5% of it) and dip buys cap a position at min(25% of PV, 10% of it) = $130K.
+
 ## Trade-offs / what to watch
 
 - Bigger size means each stop-out costs ~$200 instead of ~$77; drawdown and streak
