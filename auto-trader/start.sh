@@ -199,12 +199,5 @@ cleanup() {
 }
 trap cleanup SIGINT SIGTERM
 
-# Keep the Mac from idle-sleeping while the service runs (-s also blocks system sleep on AC).
-# Idle sleep skipped the 3:55 PM EOD sweep and left day trades open overnight (Dec 3 2026).
-# Lid-close sleep is NOT prevented. -w $$ ties caffeinate to this PID, which exec hands to npm.
-if [ -x /usr/bin/caffeinate ]; then
-  /usr/bin/caffeinate -i -s -w $$ &
-fi
-
 # Start the service (foreground — Ctrl+C to stop)
 exec npm start
