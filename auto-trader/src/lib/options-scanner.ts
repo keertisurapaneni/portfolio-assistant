@@ -276,11 +276,11 @@ async function getEarningsDate(ticker: string): Promise<Date | null> {
   return future[0] ?? null;
 }
 
+/** Finnhub's VIX quote is all zeros without a CFD-index subscription, so read ^VIX from Yahoo. */
 async function getVix(): Promise<number> {
-  const data = await finnhubFetch<{ c: number }>(
-    `https://finnhub.io/api/v1/quote?symbol=VIX&token=${FINNHUB_KEY}`
-  );
-  return data?.c ?? 20;
+  const bars = await fetchDailyBars('^VIX', '5d');
+  const last = bars?.[bars.length - 1]?.close;
+  return last != null && last > 0 ? last : 20;
 }
 
 async function getSpySma200(): Promise<{ price: number; sma200: number } | null> {

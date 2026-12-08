@@ -6,7 +6,7 @@
 import { getSupabase } from './supabase.js';
 import type { PaperTrade } from './supabase.js';
 import type { AccountType } from '../../../shared/trade-types.js';
-import { finnhubFetch } from './finnhub.js';
+import { fetchDailyBars } from './yahoo-finance.js';
 
 // ── Regime helper (SPY SMA50/SMA200 + VIX, cached per day) ─────────────────
 
@@ -40,13 +40,11 @@ async function fetchYahooBars(symbol: string): Promise<{ closes: number[] } | nu
   }
 }
 
+/** Finnhub's VIX quote is all zeros without a CFD-index subscription, so read ^VIX from Yahoo. */
 async function fetchVix(): Promise<number | null> {
-  const key = process.env.FINNHUB_API_KEY ?? '';
-  if (!key) return null;
-  const data = await finnhubFetch<{ c?: number }>(
-    `https://finnhub.io/api/v1/quote?symbol=VIX&token=${key}`,
-  );
-  return data?.c != null && data.c > 0 ? data.c : null;
+  const bars = await fetchDailyBars('^VIX', '5d');
+  const last = bars?.[bars.length - 1]?.close;
+  return last != null && last > 0 ? last : null;
 }
 
 function vixToBucket(vix: number | null): RegimeSnapshot['vix_bucket'] {
