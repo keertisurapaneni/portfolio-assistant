@@ -700,6 +700,11 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
       continue;
     }
 
+    // Everything below manages a SHORT put (BTC = buy). Scalps and LEAPs are long options
+    // managed by their own modules, and covered calls have their own loop — a "close" here
+    // would buy more of a long option, or buy a put we don't hold.
+    if (pos.mode !== 'OPTIONS_PUT') continue;
+
     // ── Check 2: Get current premium from IB ──
     if (!isConnected()) continue;
 
