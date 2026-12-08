@@ -1188,7 +1188,7 @@ export async function closeAllScalpPositionsEod(): Promise<void> {
 
   const { data: positions } = await sb
     .from('paper_trades')
-    .select('id, ticker, signal, status, option_strike, option_expiry, option_premium, option_contracts')
+    .select('id, ticker, signal, status, option_strike, option_expiry, option_premium, option_contracts, metadata')
     .eq('mode', 'OPTIONS_SCALP')
     .in('status', ['FILLED', 'PARTIAL']);
 

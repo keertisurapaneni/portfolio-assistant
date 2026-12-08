@@ -33,7 +33,7 @@
  *   9.5 IV spike filter — sudden >20pt IV jump = news event, skip
  */
 
-import { getSupabase, createAutoTradeEvent } from './supabase.js';
+import { getSupabase, createAutoTradeEvent, loadConfig } from './supabase.js';
 import { ACTIVE_STATUSES } from '../../../shared/trade-status-sets.js';
 import { getOptionsChain, type OptionGreeks, type ExpiryConstraints } from './options-chain.js';
 import { isConnected, placeOptionsOrder, getDefaultAccount, getPaperConnection } from '../ib-connection.js';
@@ -41,6 +41,9 @@ import { fetchDailyBars, fetchQuote, sma as calcSma, estimateHistoricalVol } fro
 import { getFundamentalGrade } from './fundamental-grader.js';
 
 import { finnhubFetch, FINNHUB_KEY } from './finnhub.js';
+import {
+  WHEEL_PUT_UNIVERSE, WHEEL_ETFS, WHEEL_DEFAULT_TIER, WHEEL_MAX_EXPOSURE_PCT, getWheelExposure, perNameCap,
+} from './wheel-policy.js';
 
 // ── Constants ────────────────────────────────────────────
 const MIN_STOCK_PRICE = 20;
@@ -1079,15 +1082,34 @@ export async function runOptionsScan(freeCapital = 100_000): Promise<OptionsScan
   const sb = getSupabase();
   const scanDate = new Date().toISOString().slice(0, 10);
 
-  // Load active watchlist (include sector to avoid Finnhub profile2 call per ticker)
-  const { data: watchlist } = await sb
+  // Puts are sold only on the wheel universe. options_watchlist still supplies tier/sector/
+  // min_price where it has a row (active or not); names without one get conservative defaults.
+  const { data: watchlistRows } = await sb
     .from('options_watchlist')
-    .select('ticker, min_price, notes, tier, is_index_etf, sector')
-    .eq('active', true)
-    .order('ticker');
+    .select('ticker, min_price, notes, tier, is_index_etf, sector');
+  const rowByTicker = new Map(((watchlistRows ?? []) as WatchlistEntry[]).map(r => [r.ticker.toUpperCase(), r]));
+  const watchlist: WatchlistEntry[] = [...WHEEL_PUT_UNIVERSE].sort().map(ticker => rowByTicker.get(ticker) ?? {
+    ticker,
+    min_price: null,
+    notes: null,
+    tier: WHEEL_DEFAULT_TIER[ticker] ?? 'STABLE',
+    is_index_etf: WHEEL_ETFS.has(ticker),
+    sector: null,
+  });
 
-  if (!watchlist?.length) {
-    return { opportunities: [], skipped: [], scanDate, spyAboveSma200: true, vix: 20, openPutCount: 0 };
+  // Assignment caps: assigned shares (IB cost) + cash backing open puts.
+  const accountValue = (await loadConfig()).portfolioValue;
+  const maxExposure = accountValue * WHEEL_MAX_EXPOSURE_PCT;
+  let exposure: Awaited<ReturnType<typeof getWheelExposure>>;
+  try {
+    exposure = await getWheelExposure();
+  } catch (err) {
+    console.warn(`[Options Scanner] Wheel exposure unavailable (${err instanceof Error ? err.message : err}) — no new puts this scan`);
+    return { opportunities: [], skipped: [{ ticker: '*', reason: 'wheel_exposure_unavailable' }], scanDate, spyAboveSma200: true, vix: 20, openPutCount: 0 };
+  }
+  console.log(`[Options Scanner] Wheel exposure $${(exposure.total / 1000).toFixed(0)}k / cap $${(maxExposure / 1000).toFixed(0)}k (${(WHEEL_MAX_EXPOSURE_PCT * 100).toFixed(0)}% of $${(accountValue / 1000).toFixed(0)}k)`);
+  if (exposure.total >= maxExposure) {
+    return { opportunities: [], skipped: [{ ticker: '*', reason: 'wheel_exposure_cap' }], scanDate, spyAboveSma200: true, vix: 20, openPutCount: 0 };
   }
 
   // Fetch auto-trade config (including auto-tuned wheel params) before building scan context
@@ -1119,6 +1141,22 @@ export async function runOptionsScan(freeCapital = 100_000): Promise<OptionsScan
         entry.is_index_etf ?? false,
         entry.sector,
       );
+
+      if (!('skipped' in result)) {
+        const perContract = result.strike * 100;
+        const nameRoom = perNameCap(result.ticker, accountValue) - (exposure.byTicker.get(result.ticker.toUpperCase()) ?? 0);
+        const fit = Math.floor(Math.min(nameRoom, maxExposure - exposure.total) / perContract);
+        if (fit < 1) {
+          const reason = nameRoom < perContract ? 'wheel_per_name_cap' : 'wheel_exposure_cap';
+          console.log(`[Options Scanner] ${num} ${entry.ticker.padEnd(5)} ✗  ${reason} ($${result.strike} put needs $${(perContract / 1000).toFixed(0)}k)`);
+          skipped.push({ ticker: result.ticker, reason });
+          await new Promise(r => setTimeout(r, 500));
+          continue;
+        }
+        if (result.contracts > fit) result.contracts = fit;
+        exposure.total += perContract * result.contracts;
+        exposure.byTicker.set(result.ticker.toUpperCase(), (exposure.byTicker.get(result.ticker.toUpperCase()) ?? 0) + perContract * result.contracts);
+      }
 
       if ('skipped' in result) {
         console.log(`[Options Scanner] ${num} ${entry.ticker.padEnd(5)} ✗  ${result.reason}`);
@@ -1152,8 +1190,13 @@ export async function runOptionsScan(freeCapital = 100_000): Promise<OptionsScan
 
   console.log(`[Options Scanner] ━━━ Done — ${opportunities.length} qualified, ${skipped.length} skipped ━━━\n`);
 
-  // Sort by annual yield descending
-  opportunities.sort((a, b) => b.annualYield - a.annualYield);
+  // Stability first, then yield — ranking by yield alone put the most volatile names on top.
+  const rank = (t: OptionsTradeTicket) => {
+    const entry = watchlist.find(w => w.ticker.toUpperCase() === t.ticker.toUpperCase());
+    if (entry?.is_index_etf) return 0;
+    return entry?.tier === 'STABLE' ? 1 : entry?.tier === 'GROWTH' ? 2 : 3;
+  };
+  opportunities.sort((a, b) => rank(a) - rank(b) || b.annualYield - a.annualYield);
 
   // Persist opportunities
   for (const opp of opportunities) {
