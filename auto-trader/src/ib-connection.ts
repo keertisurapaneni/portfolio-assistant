@@ -466,6 +466,10 @@ export class IBConnection {
         return;
       }
 
+      // 10167/10090: "displaying delayed / partial market data" — a notice, not a failure;
+      // the paper account sends it with every option quote and the ticks still follow.
+      if (code === 10167 || code === 10090) return;
+
       if (reqId != null && code != null && this._pendingReqCallbacks.has(reqId)) {
         const cb = this._pendingReqCallbacks.get(reqId)!;
         this._pendingReqCallbacks.delete(reqId);

@@ -290,12 +290,21 @@ async function getOptionChainParams(conId: number, symbol: string): Promise<Opti
         resolve(result);
       };
 
-      const timeout = setTimeout(() => finish(allParams[0] ?? null), 30_000);
+      // Prefer the standard class (named after the symbol) over adjusted series like "2AMD".
+      const sym = symbol.toUpperCase();
+      const smartClasses = new Set<string>();
+      const best = () => {
+        if (smartClasses.size > 1 && smartClasses.has(sym)) _multiClassSymbols.add(sym);
+        return allParams.find(p => p.tradingClass === sym) ?? allParams[0] ?? null;
+      };
+
+      const timeout = setTimeout(() => finish(best()), 30_000);
 
       registerReqErrorCallback(reqId, () => finish(null));
 
       const paramHandler = (rId: number, exchange: string, _conId: number, tradingClass: string, multiplier: string, expirations: string[], strikes: number[]) => {
         if (rId !== reqId) return;
+        if (exchange === 'SMART') smartClasses.add(tradingClass);
         if (exchange === 'SMART' || allParams.length === 0) {
           allParams.unshift({ expirations: Array.from(expirations).sort(), strikes: Array.from(strikes).sort((a, b) => a - b), multiplier, tradingClass });
         } else {
@@ -305,7 +314,7 @@ async function getOptionChainParams(conId: number, symbol: string): Promise<Opti
 
       const endHandler = (rId: number) => {
         if (rId !== reqId || resolved) return;
-        finish(allParams[0] ?? null);
+        finish(best());
       };
 
       emitter.on(EventName.securityDefinitionOptionParameter, paramHandler);
@@ -321,6 +330,16 @@ async function getOptionChainParams(conId: number, symbol: string): Promise<Opti
 
 // ── Get Greeks for a Specific Option Contract ─────────────
 
+// Symbols whose options trade under more than one class (e.g. AMD + the adjusted "2AMD"
+// series) — IB rejects the contract as ambiguous unless the class is pinned.
+const _multiClassSymbols = new Set<string>();
+
+/** Trading class to pin on quotes/orders for this symbol, or undefined to let IB resolve it. */
+export function optionTradingClassFor(symbol: string): string | undefined {
+  const s = symbol.toUpperCase();
+  return _multiClassSymbols.has(s) ? s : undefined;
+}
+
 export async function getOptionGreeksForContract(
   symbol: string,
   strike: number,
@@ -328,22 +347,39 @@ export async function getOptionGreeksForContract(
   optionType: 'P' | 'C',
   underlyingPrice: number,
 ): Promise<OptionGreeks | null> {
+  const result = await quoteOptionContract(symbol, strike, expiry, optionType, underlyingPrice, optionTradingClassFor(symbol));
+  if (result !== 'ambiguous') return result;
+  _multiClassSymbols.add(symbol.toUpperCase());
+  const retry = await quoteOptionContract(symbol, strike, expiry, optionType, underlyingPrice, symbol.toUpperCase());
+  return retry === 'ambiguous' ? null : retry;
+}
+
+async function quoteOptionContract(
+  symbol: string,
+  strike: number,
+  expiry: string,
+  optionType: 'P' | 'C',
+  underlyingPrice: number,
+  tradingClass?: string,
+): Promise<OptionGreeks | null | 'ambiguous'> {
   const ib = getIBApi();
   if (!ib || !isConnected()) return null;
 
   // Normalize to YYYYMMDD — IB rejects dashed dates; callers may pass either.
   const expiryYmd = expiry.replace(/-/g, '');
+  const isAmbiguous = (code: number, msg: unknown) =>
+    code === 200 && !tradingClass && /ambiguous/i.test(String(msg ?? ''));
 
   await acquireRequestSlot();
   try {
-    return await new Promise<OptionGreeks | null>((resolve) => {
+    return await new Promise<OptionGreeks | null | 'ambiguous'>((resolve) => {
       const reqId = getNextOrderId();
       const emitter = ib as unknown as NodeJS.EventEmitter;
       let resolved = false;
       let bidPrice = -1, askPrice = -1;
       let impliedVol = 0, delta = 0, theta = 0, gamma = 0, vega = 0, modelPrice = 0;
 
-      // tradingClass intentionally omitted — hardcoding symbol-as-class causes
+      // tradingClass only for multi-class symbols — hardcoding symbol-as-class causes
       // code-200 for tickers where IB's class differs (same rule as placeOptionsOrder).
       const contract: Contract = {
         symbol: symbol.toUpperCase(),
@@ -354,9 +390,10 @@ export async function getOptionGreeksForContract(
         right: optionType === 'P' ? OptionType.Put : OptionType.Call,
         lastTradeDateOrContractMonth: expiryYmd,
         multiplier: 100,
+        ...(tradingClass ? { tradingClass } : {}),
       };
 
-      function finish(result: OptionGreeks | null) {
+      function finish(result: OptionGreeks | null | 'ambiguous') {
         if (resolved) return;
         resolved = true;
         clearTimeout(timeout);
@@ -404,7 +441,7 @@ export async function getOptionGreeksForContract(
       }, 12_000);
 
       // Centralized per-request error routing (handles code 200 "no security definition")
-      registerReqErrorCallback(reqId, () => finish(null));
+      registerReqErrorCallback(reqId, (code, msg) => finish(isAmbiguous(code, msg) ? 'ambiguous' : null));
 
       // @stoqey/ib 1.5.x emits (reqId, field, iv, delta, optPrice, pvDividend, gamma, vega, theta, undPrice)
       // — there is no tickAttrib argument. Unset values arrive as undefined or IB sentinels.
@@ -430,11 +467,11 @@ export async function getOptionGreeksForContract(
       };
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const errorHandler = (_err: any, code: number, id: number) => {
+      const errorHandler = (err: any, code: number, id: number) => {
         if (id !== reqId) return;
         // 200 = no security definition, 354 = not subscribed, 10091 = needs subscription
         if ((code === 200 || code === 354 || code === 10091) && !resolved) {
-          finish(null);
+          finish(isAmbiguous(code, err?.message ?? err) ? 'ambiguous' : null);
         }
       };
 
@@ -740,7 +777,9 @@ export async function findCoveredCallContract(
   if (!expiry) return null;
 
   const floor = Math.max(minStrike, underlyingPrice * 1.02);
-  const candidates = params.strikes.filter(s => s >= floor).sort((a, b) => a - b).slice(0, 6);
+  // The strike list spans every expiry, so many of these don't exist for this one —
+  // IB rejects those within a second (code 200), so walking further up is cheap.
+  const candidates = params.strikes.filter(s => s >= floor).sort((a, b) => a - b).slice(0, 16);
   for (const strike of candidates) {
     const q = await getOptionGreeksForContract(symbol, strike, expiry, 'C', underlyingPrice);
     if (!q || q.bid <= 0 || q.ask <= 0) continue;   // not listed for this expiry, or no quote

@@ -13,7 +13,7 @@ import { getSupabase, createAutoTradeEvent } from './supabase.js';
 import { recordTradeClose } from './trade-closer.js';
 import { ACTIVE_STATUSES, CLOSED_STATUSES, OPTIONS_MODES } from '../../../shared/trade-status-sets.js';
 import { getOptionsAutoTradeConfig, autoTradeOption, type OptionsTradeTicket } from './options-scanner.js';
-import { getOptionsChain, getOptionGreeksForContract, findCoveredCallContract } from './options-chain.js';
+import { getOptionsChain, getOptionGreeksForContract, findCoveredCallContract, optionTradingClassFor } from './options-chain.js';
 import { finnhubFetch, FINNHUB_KEY } from './finnhub.js';
 import { fetchExpiryDayClose } from './option-settlement.js';
 import {
@@ -219,6 +219,7 @@ async function evaluateAndRollPut(
         expiry: newExpiry,
         contracts,
         limitPrice: newPremium,
+        tradingClass: optionTradingClassFor(pos.ticker),
         account: getDefaultAccount() ?? undefined,
       });
       ibOrderId = r.orderId;
@@ -350,6 +351,7 @@ async function ibBuyToCloseOption(
       contracts: Math.max(1, contracts),
       limitPrice: buyLimit,
       action: 'BUY',
+      tradingClass: optionTradingClassFor(ticker),
       account: getDefaultAccount() ?? undefined,
     });
     if (result.timedOut) {
@@ -1377,6 +1379,7 @@ async function evaluateAndRollCall(
         expiry: newExpiry,
         contracts,
         limitPrice: newPremium,
+        tradingClass: optionTradingClassFor(pos.ticker),
         account: getDefaultAccount() ?? undefined,
       });
       ibOrderId = r.orderId;
@@ -1604,6 +1607,7 @@ export async function ensureCoveredCallForAssignedShares(params: {
       contracts,
       limitPrice: ccPremium,
       action: 'SELL',
+      tradingClass: optionTradingClassFor(ticker),
       account: getDefaultAccount() ?? undefined,
     });
     ibOrderId = r.orderId;
