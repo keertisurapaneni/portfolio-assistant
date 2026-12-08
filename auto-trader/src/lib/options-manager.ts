@@ -700,6 +700,11 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
       continue;
     }
 
+    // Everything below manages a SHORT put (BTC = buy). Scalps and LEAPs are long options
+    // managed by their own modules, and covered calls have their own loop — a "close" here
+    // would buy more of a long option, or buy a put we don't hold.
+    if (pos.mode !== 'OPTIONS_PUT') continue;
+
     // ── Check 2: Get current premium from IB ──
     if (!isConnected()) continue;
 
@@ -1580,12 +1585,13 @@ export async function ensureCoveredCallForAssignedShares(params: {
     }
   }
 
-  // Shares from more than one assignment have a blended basis that only IB's avgCost
-  // reflects — floor at the higher of the two, and defer if IB can't be asked.
+  // IB's avgCost is the real basis: shares from several assignments blend, and any fill that
+  // sold and re-bought them (losses already realized) resets it. The put-derived basis is only
+  // a fallback for when IB doesn't show the shares yet (right after assignment).
   try {
     const ibShares = (await requestPositions())
       .find(p => p.symbol.toUpperCase() === ticker.toUpperCase() && p.secType === 'STK' && p.position > 0);
-    if (ibShares && ibShares.avgCost > acquisitionPrice) acquisitionPrice = ibShares.avgCost;
+    if (ibShares && ibShares.avgCost > 0) acquisitionPrice = ibShares.avgCost;
   } catch {
     return { placed: false, reason: 'no_ib_cost_basis' };
   }
