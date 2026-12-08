@@ -984,12 +984,16 @@ export async function manageScalpPositions(): Promise<void> {
 
   // No opened_at filter — include stale scalps from prior days so they get
   // management until the 3:45 PM EOD close sweeps them.
-  const { data: positions } = await sb
+  const { data: positions, error: posErr } = await sb
     .from('paper_trades')
     .select('id, ticker, signal, option_strike, option_expiry, option_premium, option_contracts, ib_order_id, metadata, status, filled_at')
     .eq('mode', 'OPTIONS_SCALP')
     .in('status', ['FILLED', 'PARTIAL']);
 
+  if (posErr) {
+    console.error(`[Options Scalp] Management query failed — open scalps NOT managed: ${posErr.message}`);
+    return;
+  }
   if (!positions?.length) return;
 
   const today = new Date();
@@ -1184,7 +1188,7 @@ export async function closeAllScalpPositionsEod(): Promise<void> {
 
   const { data: positions } = await sb
     .from('paper_trades')
-    .select('id, ticker, signal, option_strike, option_expiry, option_premium')
+    .select('id, ticker, signal, status, option_strike, option_expiry, option_premium, option_contracts')
     .eq('mode', 'OPTIONS_SCALP')
     .in('status', ['FILLED', 'PARTIAL']);
 
