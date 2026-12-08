@@ -1100,7 +1100,9 @@ export class IBConnection {
         return reject(new Error(`${this.tag} Not connected to IB Gateway`));
       }
 
-      const { symbol, right, strike, expiry, contracts, account } = params;
+      const { symbol, right, strike, contracts, account } = params;
+      // paper_trades stores option_expiry as YYYY-MM-DD; IB rejects that (code 200, FIX field 541).
+      const expiry = params.expiry.replace(/-/g, '');
       const tick = params.limitPrice >= 3.0 ? 0.05 : 0.01;
       const limitPrice = Math.round(params.limitPrice / tick) * tick;
 
@@ -1108,7 +1110,7 @@ export class IBConnection {
       // orphaned working orders after the contract expires / is exercised.
       // Multi-day wheel/LEAP/BTC closes keep GTC so they survive overnight.
       const todayEt = new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' }).replace(/-/g, '');
-      const is0Dte = expiry.replace(/-/g, '') === todayEt;
+      const is0Dte = expiry === todayEt;
       const ibTif = params.tif === 'DAY' ? TimeInForce.DAY
         : params.tif === 'GTC' ? TimeInForce.GTC
         : is0Dte ? TimeInForce.DAY : TimeInForce.GTC;

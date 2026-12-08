@@ -9129,10 +9129,16 @@ Check the Options Wheel → Open tab to review the covered call position.`,
             .select('pnl')
             .in('mode', ['OPTIONS_PUT', 'OPTIONS_CALL'])
             .not('pnl', 'is', null)
-            .not('ib_order_id', 'is', null)   // only real IB fills — exclude paper-only/phantom
+            .or('ib_order_id.not.is.null,ib_close_order_id.not.is.null')   // only real IB fills — exclude paper-only/phantom
             .gte('closed_at', monthStart);
-          const monthlyPnl = (monthlyPnlRows ?? []).reduce((s: number, r: { pnl: number | null }) => s + (r.pnl ?? 0), 0);
+          const bookedPnl = (monthlyPnlRows ?? []).reduce((s: number, r: { pnl: number | null }) => s + (r.pnl ?? 0), 0);
+          // Assigned puts book $0 — the loss lives in the shares, so count it here.
+          const { getWheelShareLots, getWheelSharesUnrealized } = await import('./lib/wheel-policy.js');
+          const sharesUnrealized = await getWheelShareLots().then(getWheelSharesUnrealized).catch(() => null);
+          const monthlyPnl = bookedPnl + (sharesUnrealized ?? 0);
           const monthlyLossCap = -(optionsCapitalBudget * MONTHLY_LOSS_CAP_PCT);
+          const usd = (v: number) => `${v < 0 ? '-' : ''}$${Math.abs(v).toFixed(0)}`;
+          log(`Options loss breaker: booked ${usd(bookedPnl)} + assigned shares ${sharesUnrealized == null ? 'n/a' : usd(sharesUnrealized)} vs cap ${usd(monthlyLossCap)}`);
 
           if (monthlyPnl < monthlyLossCap) {
             log(`⚠️  Options: monthly loss circuit-breaker triggered — P&L $${monthlyPnl.toFixed(0)} below cap $${monthlyLossCap.toFixed(0)}. No new positions until next month.`);

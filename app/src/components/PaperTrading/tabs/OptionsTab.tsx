@@ -1326,9 +1326,11 @@ function ClosedPositionCard({ pos }: { pos: OpenOptionsPosition }) {
   const is21DteWin  = pos.close_reason === '21dte_profit';
   const is21DteCut  = pos.close_reason === '21dte_close';
   const isEarningsIv = pos.close_reason?.startsWith('earnings_iv_crush') ?? false;
+  const isSharesSold = pos.close_reason === 'wheel_shares_sold';
   const histROC = calcAnnualizedROC(pos.pnl, pos.option_capital_req, pos.opened_at, pos.closed_at);
 
   const closeExplanation = (() => {
+    if (isSharesSold)  return pos.notes ?? 'Assigned shares sold: more than 15% below cost basis and not on the wheel quality list, so the cash was freed instead of waiting for break-even.';
     if (isProfit)      return 'Premium decayed to 50% of what was collected — locked in half the max profit early. This frees capital for the next trade and avoids the final weeks of gamma risk.';
     if (isExpired)     return 'Stock stayed above the strike at expiry, so the put expired worthless. Maximum profit kept — the best possible outcome for a put seller.';
     if (isStopped)     return 'Premium rose to 3× the original amount AND the stock was below the strike — real assignment risk. Position closed to limit losses and preserve capital for better setups.';
@@ -1363,7 +1365,15 @@ function ClosedPositionCard({ pos }: { pos: OpenOptionsPosition }) {
             {is21DteCut  && <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 font-semibold">⚠️ 21 DTE cut (risk)</span>}
             {isEarningsIv && <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-100 text-purple-700 font-semibold">📉 IV crush exit</span>}
             {pos.option_assigned && <span className="text-[10px] px-1 py-0.5 rounded bg-amber-100 text-amber-700">📌 Assigned</span>}
+            {isSharesSold && <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 font-semibold">🚪 Shares sold</span>}
           </div>
+          {isSharesSold ? (
+            <p className="text-[10px] text-[hsl(var(--muted-foreground))]">
+              From ${pos.option_strike} put · {(pos.option_contracts ?? 1) * 100} shares
+              {pos.fill_price != null && <> · cost ${pos.fill_price.toFixed(2)}</>}
+              {pos.close_price != null && pos.close_price > 0 && <> → sold <span className="font-semibold text-red-600">${pos.close_price.toFixed(2)}</span></>}
+            </p>
+          ) : (
           <p className="text-[10px] text-[hsl(var(--muted-foreground))]">
             ${pos.option_strike} strike · {pos.mode === 'OPTIONS_CALL' ? 'CALL' : 'PUT'}
             {pos.fill_price != null && (
@@ -1379,6 +1389,7 @@ function ClosedPositionCard({ pos }: { pos: OpenOptionsPosition }) {
             )}
             {' · '}{pos.option_contracts ?? 1} contract{(pos.option_contracts ?? 1) !== 1 ? 's' : ''} · Exp {formatExpiry(pos.option_expiry)}
           </p>
+          )}
         </div>
         <div className="text-right shrink-0">
           <p className={cn('text-sm font-bold', (pos.pnl ?? 0) >= 0 ? 'text-emerald-600' : 'text-red-600')}>
