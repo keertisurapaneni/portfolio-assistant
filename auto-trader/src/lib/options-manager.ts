@@ -1512,7 +1512,8 @@ export async function ensureCoveredCallForAssignedShares(params: {
   acquisitionPrice: number; // share cost basis (put strike − premium)
   contracts: number;        // shares / 100
 }): Promise<{ placed: boolean; reason: string }> {
-  const { ticker, acquisitionPrice, contracts } = params;
+  const { ticker, contracts } = params;
+  let acquisitionPrice = params.acquisitionPrice;
   const sb = getSupabase();
 
   if (!isConnected()) return { placed: false, reason: 'ib_disconnected' };
@@ -1577,6 +1578,16 @@ export async function ensureCoveredCallForAssignedShares(params: {
         return { placed: false, reason: 'already_covered' };
       }
     }
+  }
+
+  // Shares from more than one assignment have a blended basis that only IB's avgCost
+  // reflects — floor at the higher of the two, and defer if IB can't be asked.
+  try {
+    const ibShares = (await requestPositions())
+      .find(p => p.symbol.toUpperCase() === ticker.toUpperCase() && p.secType === 'STK' && p.position > 0);
+    if (ibShares && ibShares.avgCost > acquisitionPrice) acquisitionPrice = ibShares.avgCost;
+  } catch {
+    return { placed: false, reason: 'no_ib_cost_basis' };
   }
 
   // A listed call (real IB expiry + strike) ~45 DTE, ≤30-delta, never below the share cost
