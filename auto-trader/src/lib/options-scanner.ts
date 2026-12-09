@@ -109,6 +109,17 @@ const RED_FLAG_SOFT = [
   'fraud', 'bankruptcy', 'class action', 'recall', 'ceo resign', 'cfo resign',
   'tariff', 'trade war', 'import duty', 'trade dispute',
 ];
+// Payment/security companies sell fraud prevention — those headlines are product news.
+const BENIGN_FRAUD = /anti-fraud|fraud (protection|prevention|detection|defen[cs]e|intelligence|tools?|solutions?|attempts|risk)|(fight|fighting|combat|combating|prevent|preventing|stop|stopping|detect|detecting) fraud|safe from fraud/;
+// Multi-story roundups ("Top Midday Stories: A…; B…", "…: Stock Market Today") pair one
+// company's name with another's headline.
+const DIGEST_HEADLINE = /top (midday |morning |afternoon )?stories|stock market today|;/;
+const NAME_ALIASES: Record<string, string[]> = {
+  GOOGL: ['google'], META: ['facebook', 'instagram'], JPM: ['jpmorgan', 'jp morgan'],
+  BAC: ['bofa'], JNJ: ['j&j'], TSM: ['tsmc'], KO: ['coke'],
+};
+const GENERIC_NAME_WORDS = new Set(['bank', 'home', 'taiwan', 'american', 'united', 'general', 'international', 'first', 'the']);
+const companyNameCache = new Map<string, string[]>();
 
 // ── Types ────────────────────────────────────────────────
 
@@ -388,16 +399,25 @@ async function getNewsSentiment(ticker: string): Promise<NewsSentimentResult> {
   const score = bullishPct - bearishPct;
   const articlesCount = sentiment?.buzz?.articlesInLastWeek ?? (news?.length ?? 0);
 
-  // Scan headlines only (not summaries — large caps always have incidental mentions)
+  // Scan headlines only (not summaries — large caps always have incidental mentions).
+  // Finnhub company-news includes market roundups and other companies' stories, so a
+  // keyword only counts when the headline names this company.
   let redFlagFound = false;
   let redFlagReason: string | null = null;
   const softHits = new Map<string, number>();
+  let names: string[] | null | undefined;
   for (const article of news ?? []) {
-    const headline = (article.headline ?? '').toLowerCase();
+    const raw = article.headline ?? '';
+    const headline = raw.toLowerCase();
     const hard = RED_FLAG_HARD.find(kw => headline.includes(kw));
+    let soft = hard ? undefined : RED_FLAG_SOFT.find(kw => headline.includes(kw));
+    if (soft === 'fraud' && BENIGN_FRAUD.test(headline)) soft = undefined;
+    if (!hard && !soft) continue;
+    if (DIGEST_HEADLINE.test(headline)) continue;
+    if (names === undefined) names = await getCompanyNames(ticker);
+    if (!headlineNamesCompany(raw, ticker, names)) continue;
     if (hard) { redFlagFound = true; redFlagReason = hard; break; }
-    const soft = RED_FLAG_SOFT.find(kw => headline.includes(kw));
-    if (soft) softHits.set(soft, (softHits.get(soft) ?? 0) + 1);
+    softHits.set(soft!, (softHits.get(soft!) ?? 0) + 1);
   }
   if (!redFlagFound) {
     for (const [kw, count] of softHits) {
@@ -406,6 +426,42 @@ async function getNewsSentiment(ticker: string): Promise<NewsSentimentResult> {
   }
 
   return { bullishPct, bearishPct, score, articlesCount, redFlagFound, redFlagReason };
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** `names` null = profile lookup failed → count every hit (old strict behaviour). */
+function headlineNamesCompany(headline: string, ticker: string, names: string[] | null): boolean {
+  if (!names) return true;
+  if (new RegExp(`(^|[^A-Za-z])${escapeRe(ticker)}([^A-Za-z]|$)`).test(headline)) return true;
+  const lower = headline.toLowerCase();
+  return names.some(n => new RegExp(`(^|[^a-z])${escapeRe(n)}([^a-z]|$)`).test(lower));
+}
+
+/** Lowercase name forms a headline would use for this company ("Amazon.com Inc" → ["amazon"]). */
+async function getCompanyNames(ticker: string): Promise<string[] | null> {
+  const cached = companyNameCache.get(ticker);
+  if (cached) return cached;
+  const data = await finnhubFetch<{ name?: string }>(
+    `https://finnhub.io/api/v1/stock/profile2?symbol=${ticker}&token=${FINNHUB_KEY}`
+  );
+  if (!data) return null;
+  // ETFs have no profile name: only headlines naming the ticker itself count.
+  if (!data.name) { companyNameCache.set(ticker, []); return []; }
+  const core = data.name.toLowerCase()
+    .replace(/\.com\b/g, '')
+    .replace(/[,.]/g, ' ')
+    .replace(/\b(inc|corp|corporation|co|company|ltd|plc|holdings?|group|nv|sa|ag|class [a-c])\b/g, ' ')
+    .replace(/&\s*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const names = new Set(NAME_ALIASES[ticker] ?? []);
+  if (core.length >= 3) names.add(core);
+  const first = core.split(' ')[0];
+  if (first && first.length >= 4 && !GENERIC_NAME_WORDS.has(first)) names.add(first);
+  const result = [...names];
+  companyNameCache.set(ticker, result);
+  return result;
 }
 
 // ── Sector Profile ────────────────────────────────────────
