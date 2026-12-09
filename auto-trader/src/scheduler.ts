@@ -281,6 +281,8 @@ const FINNHUB_BASE = 'https://finnhub.io/api/v1';
 const FINNHUB_KEY = process.env.FINNHUB_API_KEY ?? '';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const STRATEGY_X_CONSECUTIVE_LOSS_LIMIT = 3;
+/** No new day-trade entries from 3:30 PM ET: softClose runs 3:45, hard close 3:55. */
+const DAY_TRADE_ENTRY_CUTOFF_MIN = 15 * 60 + 30;
 let _lastDailyVideoQueueLogDate = '';
 
 // ── Public API ───────────────────────────────────────────
@@ -3838,6 +3840,7 @@ function scanResultToEval(result: string): { status: ScanEvaluationStatus; reaso
   if (result === 'skipped:inside_orb')          return { status: 'watching',  reason: 'ORB — waiting for breakout' };
   if (result === 'skipped:outside-market-hours')return { status: 'watching',  reason: 'Outside market hours' };
   if (result === 'skipped:news_blackout')       return { status: 'watching',  reason: 'High-impact US release — waiting it out' };
+  if (result === 'skipped:late_day_entry')      return { status: 'blocked',   reason: 'Too late — no new day trades after 3:30 PM' };
   if (result.startsWith('skipped:rr_'))         return { status: 'watching',  reason: 'R/R too low at current price' };
   if (result === 'skipped:no_long_to_sell')     return { status: 'blocked',   reason: 'No position to close' };
   if (result === 'skipped:duplicate')           return { status: 'blocked',   reason: 'Already trading this ticker' };
@@ -3876,6 +3879,11 @@ async function executeScannerTrade(
   // spreads are widest right at open. The dedicated 9:36 first-candle cron
   // handles first-candle setups; scanner trades shouldn't race it.
   if (!isMarketHoursET() || getETMinutes() < 9 * 60 + 35) return 'skipped:outside-market-hours';
+
+  if (mode === 'DAY_TRADE' && getETMinutes() >= DAY_TRADE_ENTRY_CUTOFF_MIN) {
+    log(`${ticker}: DAY_TRADE skipped — after 3:30 PM ET entry cutoff (EOD sweep force-closes at 3:55)`);
+    return 'skipped:late_day_entry';
+  }
 
   if (mode === 'DAY_TRADE' || mode === 'SWING_TRADE') {
     const release = await getActiveNewsBlackout();
@@ -5200,6 +5208,11 @@ async function executeExternalStrategySignal(
     });
     return 'skipped';
   };
+
+  if ((signal.mode === 'DAY_TRADE' || signal.mode === 'DAY_PENNY') && !skipConfirmationGates
+      && getETMinutes() >= DAY_TRADE_ENTRY_CUTOFF_MIN) {
+    return skipExternalSignal('After 3:30 PM ET day-trade entry cutoff — EOD sweep force-closes at 3:55', 'late_day_entry');
+  }
 
   // ── Per-source block list ──────────────────────────────────────────────────
   // Hard block specific influencers whose signals have a consistent loss record.
