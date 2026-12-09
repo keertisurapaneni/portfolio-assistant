@@ -33,6 +33,7 @@ import { isConnected, placeOptionsOrder, cancelOrder, getDefaultAccount, resolve
 import { findAtmStrike, getOptionGreeksForContract, type AtmPricingSource } from './options-chain.js';
 import { finnhubFetch, FINNHUB_KEY, FINNHUB_BASE } from './finnhub.js';
 import { fetchVwap } from './vwap.js';
+import { fetchDailyBars } from './yahoo-finance.js';
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
@@ -82,6 +83,19 @@ function getTodayExpiry(): string {
   const mo = String(et.getMonth() + 1).padStart(2, '0');
   const d  = String(et.getDate()).padStart(2, '0');
   return `${y}${mo}${d}`;
+}
+
+let _high52Cache: { date: string; value: number } | null = null;
+
+/** Finnhub's /quote has no 52-week high, so derive it from a year of Yahoo daily highs (cached per day). */
+async function getSpy52WeekHigh(): Promise<number | null> {
+  const today = getTodayExpiry();
+  if (_high52Cache?.date === today) return _high52Cache.value;
+  const bars = await fetchDailyBars(TICKER, '1y');
+  if (!bars?.length) return null;
+  const value = Math.max(...bars.map(b => b.high));
+  _high52Cache = { date: today, value };
+  return value;
 }
 
 /**
@@ -198,17 +212,21 @@ export async function runBasketballScan(): Promise<void> {
   }
 
   // ATH gate: only valid when market is near 52-week high
-  const quote = await finnhubFetch<{ c?: number; h52?: number; o?: number }>(
-    `${FINNHUB_BASE}/quote?symbol=${TICKER}&token=${FINNHUB_KEY}`,
-  );
+  const [quote, high52] = await Promise.all([
+    finnhubFetch<{ c?: number }>(`${FINNHUB_BASE}/quote?symbol=${TICKER}&token=${FINNHUB_KEY}`),
+    getSpy52WeekHigh(),
+  ]);
 
-  if (!quote?.c || !quote.h52) {
+  if (!quote?.c) {
     console.log('[Basketball] SPY quote unavailable');
+    return;
+  }
+  if (!high52) {
+    console.log('[Basketball] SPY 52-week high unavailable');
     return;
   }
 
   const spyPrice = quote.c;
-  const high52   = quote.h52;
 
   if (spyPrice < high52 * ATH_PROXIMITY_THRESHOLD) {
     console.log(

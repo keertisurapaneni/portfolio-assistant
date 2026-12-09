@@ -270,6 +270,7 @@ const RETRYABLE_SKIP_PREFIXES = [
   'skipped:news_blackout',
   'failed:order',      // transient IB connectivity failure — retry next cycle
   'failed:no_contract', // IB connection down — retry when reconnected
+  'failed:fa',          // Gemini outage/quota (e.g. 503) — not a verdict on the ticker
 ];
 
 function isRetryableSkip(result: string): boolean {

@@ -858,7 +858,7 @@ export async function manageCreditSpreadPositions(): Promise<void> {
       // Price the HELD spread by fetching bid/ask for each specific leg.
       // Buy-to-close cost = short leg ask (to buy back) − long leg bid (to sell back).
       // Fallback: when IB chain data is unavailable, estimate value from intrinsic value
-      // so the stop-loss and profit-take rules can still fire. Without this fallback, a
+      // so the stop-loss and time-exit rules can still fire. Without this fallback, a
       // deeply ITM spread always shows P&L = 0 and the stop loss never triggers.
       let currentSpreadValue = netCredit;
       let pricingSource: 'greeks' | 'intrinsic' | 'fallback' = 'fallback';
@@ -901,8 +901,10 @@ export async function manageCreditSpreadPositions(): Promise<void> {
 
       let closeReason: string | null = null;
 
-      // Rule 1: Take profit at 50% of max gain
-      if (pnlPctOfMaxGain >= 50) {
+      // Rule 1: Take profit at 50% of max gain.
+      // Needs real quotes: intrinsic ignores time value, so near/OTM spreads with weeks left
+      // price far too low (ABBV 290/270 @ 38 DTE: $2.00 estimate vs ~$7–9 real).
+      if (pnlPctOfMaxGain >= 50 && pricingSource === 'greeks') {
         closeReason = 'profit_take_50pct';
       }
 
