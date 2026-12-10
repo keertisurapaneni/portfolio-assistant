@@ -35,6 +35,8 @@ export interface OpenOptionRow {
   option_expiry: string | null;
   option_contracts: number | null;
   quantity: number | null;
+  status?: string | null;
+  metadata?: Record<string, unknown> | null;
 }
 
 interface Leg { ticker: string; right: 'P' | 'C'; strike: number; expiry: string; qty: number }
@@ -59,7 +61,10 @@ function dayDiff(a: string, b: string): number {
 export function expectedLegs(r: OpenOptionRow): Leg[] {
   if (!r.option_expiry) return [];
   const expiry = ymd(r.option_expiry);
-  const n = r.option_contracts ?? r.quantity ?? 0;
+  const remaining = Number(r.metadata?.contracts_remaining);
+  const n = r.mode === 'OPTIONS_SCALP' && r.status === 'PARTIAL' && remaining > 0
+    ? remaining
+    : r.option_contracts ?? r.quantity ?? 0;
   if (n <= 0) return [];
   const leg = (right: 'P' | 'C', strike: number | null, qty: number): Leg[] =>
     strike == null ? [] : [{ ticker: r.ticker, right, strike: Number(strike), expiry, qty }];
@@ -128,7 +133,7 @@ export async function reconcileOptionPositions(): Promise<void> {
   const [positions, { data: rows, error }] = await Promise.all([
     requestPositions(),
     sb.from('paper_trades')
-      .select('ticker, mode, signal, spread_type, option_strike, spread_short_strike, spread_long_strike, option_expiry, option_contracts, quantity')
+      .select('ticker, mode, signal, spread_type, option_strike, spread_short_strike, spread_long_strike, option_expiry, option_contracts, quantity, status, metadata')
       .in('status', ['PENDING', 'SUBMITTED', 'FILLED', 'PARTIAL'])
       .or('mode.like.OPTIONS*,mode.eq.CREDIT_SPREAD'),
   ]);

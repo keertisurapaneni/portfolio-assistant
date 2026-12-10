@@ -100,6 +100,17 @@ export async function runEndOfDayReconciliation(accountType: AccountType = 'pape
   let matched = 0;
   const correctionDetails: string[] = [];
 
+  const orderNotional = new Map<number, { qty: number; notional: number }>();
+  for (const e of executions) {
+    const agg = orderNotional.get(e.orderId) ?? { qty: 0, notional: 0 };
+    agg.qty += e.shares;
+    agg.notional += e.shares * e.price;
+    orderNotional.set(e.orderId, agg);
+  }
+  const orderVwap = new Map<number, number>();
+  for (const [id, agg] of orderNotional) if (agg.qty > 0) orderVwap.set(id, agg.notional / agg.qty);
+  const scalpEntryOrdersDone = new Set<number>();
+
   for (const exec of executions) {
     // Try to match by order ID — could be parent (entry), TP, or SL
     let trade = tradeByOrderId.get(exec.orderId);
@@ -156,16 +167,32 @@ export async function runEndOfDayReconciliation(accountType: AccountType = 'pape
     matched++;
 
     if (matchType === 'entry') {
+      const isScalp = trade.mode === 'OPTIONS_SCALP';
+      if (isScalp && scalpEntryOrdersDone.has(exec.orderId)) continue;
+      if (isScalp) scalpEntryOrdersDone.add(exec.orderId);
+      // A multi-contract scalp entry can fill across executions — compare against the order VWAP.
+      const execPrice = isScalp ? (orderVwap.get(exec.orderId) ?? exec.price) : exec.price;
+
       // Check entry fill price
       const currentFill = trade.fill_price;
-      if (currentFill != null && Math.abs(currentFill - exec.price) > 0.005) {
+      if (currentFill != null && Math.abs(currentFill - execPrice) > 0.005) {
         const qty = trade.quantity ?? 1;
         const isLong = trade.signal === 'BUY';
 
-        const updates: Record<string, unknown> = { fill_price: exec.price };
+        const updates: Record<string, unknown> = { fill_price: execPrice };
+        const isOptionRow = trade.mode.startsWith('OPTIONS_') || trade.mode === 'CREDIT_SPREAD';
 
-        // If trade is closed, recalculate P&L with corrected fill price
-        if (trade.close_price != null && trade.close_price > 0) {
+        if (isScalp) {
+          // Long premium, ×100 per contract. Shift pnl by the fill correction instead of
+          // recomputing from close_price, which after a partial exit is the runner's price only.
+          const contracts = (trade as PaperTrade & { option_contracts?: number | null }).option_contracts ?? trade.quantity ?? 1;
+          if (trade.pnl != null && currentFill > 0) {
+            const pnl = trade.pnl - (execPrice - currentFill) * 100 * contracts;
+            updates.pnl = parseFloat(pnl.toFixed(2));
+            updates.pnl_percent = parseFloat(((pnl / (execPrice * 100 * contracts)) * 100).toFixed(2));
+          }
+        } else if (!isOptionRow && trade.close_price != null && trade.close_price > 0) {
+          // If trade is closed, recalculate P&L with corrected fill price
           const pnl = isLong
             ? (trade.close_price - exec.price) * qty
             : (exec.price - trade.close_price) * qty;
@@ -175,8 +202,8 @@ export async function runEndOfDayReconciliation(accountType: AccountType = 'pape
 
         await sb.from(tTable).update(updates).eq('id', trade.id);
         corrected++;
-        correctionDetails.push(`${trade.ticker}: fill_price ${currentFill.toFixed(2)} → ${exec.price.toFixed(2)}`);
-        log(`Corrected ${trade.ticker} fill_price: $${currentFill.toFixed(2)} → $${exec.price.toFixed(2)}`);
+        correctionDetails.push(`${trade.ticker}: fill_price ${currentFill.toFixed(2)} → ${execPrice.toFixed(2)}`);
+        log(`Corrected ${trade.ticker} fill_price: $${currentFill.toFixed(2)} → $${execPrice.toFixed(2)}`);
       }
     } else {
       // TP, SL, trailing-stop, or EOD close fill — correct close price and P&L.

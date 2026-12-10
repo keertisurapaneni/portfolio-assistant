@@ -19,21 +19,24 @@
  * Exit rules (managed by existing manageScalpPositions loop):
  *   - 100% profit target (premium doubles)
  *   - 50% stop loss (premium halves)
- *   - 3:30 PM ET forced close (0DTE — 15 min earlier than regular scalp)
+ *   - No +50% partial — a 1-contract position has nothing to split
+ *   - 3:30 PM ET forced close (0DTE — 15 min earlier than regular scalp; 12:30 on early-close days)
  *
  * Limits:
  *   - Max 1 basketball trade per day (0DTE is higher risk than weekly scalp)
  *   - Max $500 premium per trade, 1 contract
  *   - Uses OPTIONS_SCALP mode so management/EOD loops already handle it
- *   - option_expiry = today → natural distinguisher from weekly scalp trades
+ *   - Identified by notes '[BASKETBALL] …' (and metadata.strategy = 'basketball')
  */
 
 import { getSupabase, createAutoTradeEvent } from './supabase.js';
-import { isConnected, placeOptionsOrder, cancelOrder, getDefaultAccount, resolveOptionConId } from '../ib-connection.js';
+import { isConnected, placeOptionsOrder, getDefaultAccount, resolveOptionConId } from '../ib-connection.js';
 import { findAtmStrike, getOptionGreeksForContract, type AtmPricingSource } from './options-chain.js';
 import { finnhubFetch, FINNHUB_KEY, FINNHUB_BASE } from './finnhub.js';
 import { fetchVwap } from './vwap.js';
 import { fetchDailyBars } from './yahoo-finance.js';
+import { closeScalpRowsAtEod, settleEntryOrder, SCALP_ROW_COLUMNS, type ScalpRow } from './options-scalp.js';
+import { getEtDateKey, getEtMinutes, etWallTimeToDate, getMarketCloseMinutesET } from './market-calendar.js';
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
@@ -61,6 +64,12 @@ const MAX_PREMIUM = 500;        // $500 cap (1 contract × $5.00 premium)
 // Reuse the same profit/loss multipliers as regular scalp
 const PROFIT_TARGET_MULT = 2.0;
 const STOP_LOSS_MULT = 0.50;
+
+const ENTRY_START_MINUTES_ET = 10 * 60;
+const ENTRY_END_BEFORE_CLOSE_MIN = 60;   // 3:00 PM normally, 12:00 PM on early-close days
+
+/** notes prefix written at entry — the only marker older basketball rows carry. */
+export const BASKETBALL_NOTES_LIKE = '[BASKETBALL]%';
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -183,10 +192,9 @@ function detectBasketballEntry(bars: number[]): BasketballSignal {
  * Called every 5 minutes by the scheduler between 10 AM and 3 PM ET.
  */
 export async function runBasketballScan(): Promise<void> {
-  // Time gate: 10 AM–3 PM ET only
-  const nowET = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
-  const etHour = nowET.getHours();
-  if (etHour < 10 || etHour >= 15) return;
+  // Time gate: 10 AM–3 PM ET only (10 AM–noon on early-close days)
+  const etMinutes = getEtMinutes();
+  if (etMinutes < ENTRY_START_MINUTES_ET || etMinutes >= getMarketCloseMinutesET() - ENTRY_END_BEFORE_CLOSE_MIN) return;
 
   if (!isConnected()) {
     console.log('[Basketball] IB not connected — skipping');
@@ -195,15 +203,15 @@ export async function runBasketballScan(): Promise<void> {
 
   const sb = getSupabase();
   const todayExpiry = getTodayExpiry();
-  const todayStart  = new Date();
-  todayStart.setHours(0, 0, 0, 0);
+  const todayStart  = etWallTimeToDate(getEtDateKey(), 0);
 
-  // Daily cap: max 1 0DTE basketball trade
+  // Daily cap: max 1 basketball trade — other 0DTE scalps (SPY/QQQ ORB, VWAP) don't count
   const { data: todayTrades } = await sb
     .from('paper_trades')
     .select('id')
     .eq('mode', 'OPTIONS_SCALP')
-    .eq('option_expiry', todayExpiry)
+    .like('notes', BASKETBALL_NOTES_LIKE)
+    .not('status', 'in', '(CANCELLED,REJECTED)')
     .gte('opened_at', todayStart.toISOString());
 
   if ((todayTrades ?? []).length >= MAX_TRADES_PER_DAY) {
@@ -338,7 +346,9 @@ async function executeBaskeball(p: BasketballParams): Promise<boolean> {
     : `Resistance rejection at $${p.level} zone`;
   const targetDesc = p.vwap ? `, target VWAP $${p.vwap.toFixed(2)}` : '';
 
-  const resolved = await resolveOptionConId(TICKER, p.right, p.strike, p.expiry);
+  const resolved = await resolveOptionConId(TICKER, p.right, p.strike, p.expiry, undefined, {
+    exactExpiry: true, preferTradingClass: TICKER,
+  });
   if (!resolved) {
     console.log(`[Basketball] No IB security definition for $${p.strike}${p.right} ${p.expiry} — skip`);
     createAutoTradeEvent({
@@ -394,10 +404,8 @@ async function executeBaskeball(p: BasketballParams): Promise<boolean> {
     return false;
   }
 
-  if (result.timedOut || !result.avgFillPrice || result.avgFillPrice <= 0) {
-    if (result.orderId && isConnected()) {
-      try { cancelOrder(result.orderId); } catch { /* best-effort */ }
-    }
+  const fill = await settleEntryOrder(result, p.contracts, TICKER);
+  if (!fill) {
     console.log('[Basketball] SPY 0DTE — no fill');
     createAutoTradeEvent({
       ticker: TICKER, event_type: 'warning', action: 'skipped', source: 'scanner', mode: 'OPTIONS_SCALP',
@@ -406,6 +414,8 @@ async function executeBaskeball(p: BasketballParams): Promise<boolean> {
     }).catch(() => {});
     return false;
   }
+  const contracts = fill.filledQty;
+  const fillPrice = fill.avgFillPrice;
 
   const { data: trade, error } = await sb
     .from('paper_trades')
@@ -414,19 +424,20 @@ async function executeBaskeball(p: BasketballParams): Promise<boolean> {
       mode:             'OPTIONS_SCALP',
       signal:           p.signal,
       entry_price:      p.price,
-      quantity:         p.contracts,
-      position_size:    Math.round(result.avgFillPrice * 100 * p.contracts),
+      quantity:         contracts,
+      position_size:    Math.round(fillPrice * 100 * contracts),
       status:           'FILLED',
-      fill_price:       result.avgFillPrice,
+      fill_price:       fillPrice,
       filled_at:        new Date().toISOString(),
       ib_order_id:      result.orderId,
       option_strike:    p.strike,
       option_expiry:    resolved.resolvedExpiry,
-      option_premium:   result.avgFillPrice,
-      option_contracts: p.contracts,
+      option_premium:   fillPrice,
+      option_contracts: contracts,
       option_delta:     delta,
       notes:            `[BASKETBALL] Buy ${p.right === 'C' ? 'call' : 'put'}: $${p.strike} 0DTE — ${zoneDesc}${targetDesc}`,
       scanner_reason:   `Basketball zone $${p.level} — δ ${Math.abs(delta).toFixed(2)}, spread ${p.spreadPct.toFixed(1)}%, SPY $${p.price.toFixed(2)}`,
+      metadata:         { con_id: resolved.conId, strategy: 'basketball', contracts_requested: p.contracts },
     })
     .select('id')
     .single();
@@ -435,15 +446,15 @@ async function executeBaskeball(p: BasketballParams): Promise<boolean> {
     console.error(`[Basketball] DB insert failed AFTER fill IB #${result.orderId}:`, error?.message);
     createAutoTradeEvent({
       ticker: TICKER, event_type: 'error', action: 'failed', source: 'scanner', mode: 'OPTIONS_SCALP',
-      message: `CRITICAL: basketball FILLED in IB #${result.orderId} @ $${result.avgFillPrice.toFixed(2)} but paper_trades insert failed`,
-      metadata: { orderId: result.orderId, fillPrice: result.avgFillPrice, strike: p.strike, expiry: resolved.resolvedExpiry },
+      message: `CRITICAL: basketball FILLED ${contracts}x in IB #${result.orderId} @ $${fillPrice.toFixed(2)} but paper_trades insert failed`,
+      metadata: { orderId: result.orderId, fillPrice, contracts, strike: p.strike, expiry: resolved.resolvedExpiry, conId: resolved.conId },
     }).catch(() => {});
     return false;
   }
 
   console.log(
     `[Basketball] ✅ SPY ${p.right === 'C' ? 'CALL' : 'PUT'} $${p.strike} 0DTE `
-    + `@ $${result.avgFillPrice.toFixed(2)} | IB #${result.orderId} | ${zoneDesc}`,
+    + `${contracts}x @ $${fillPrice.toFixed(2)} | IB #${result.orderId} | ${zoneDesc}`,
   );
 
   createAutoTradeEvent({
@@ -452,8 +463,8 @@ async function executeBaskeball(p: BasketballParams): Promise<boolean> {
     action:     'executed',
     source:     'scanner',
     mode:       'OPTIONS_SCALP',
-    message:    `🏀 Basketball 0DTE ${p.right === 'C' ? 'CALL' : 'PUT'} $${p.strike} @ $${result.avgFillPrice.toFixed(2)} — ${zoneDesc}${targetDesc}`,
-    metadata:   { strike: p.strike, expiry: resolved.resolvedExpiry, premium: result.avgFillPrice, delta, right: p.right, level: p.level, conId: resolved.conId },
+    message:    `🏀 Basketball 0DTE ${p.right === 'C' ? 'CALL' : 'PUT'} $${p.strike} @ $${fillPrice.toFixed(2)} — ${zoneDesc}${targetDesc}`,
+    metadata:   { strike: p.strike, expiry: resolved.resolvedExpiry, premium: fillPrice, contracts, delta, right: p.right, level: p.level, conId: resolved.conId },
   }).catch(() => {});
 
   return true;
@@ -462,92 +473,32 @@ async function executeBaskeball(p: BasketballParams): Promise<boolean> {
 // ── 0DTE Early Close ─────────────────────────────────────────────────────────
 
 /**
- * Force-close any open basketball (0DTE SPY) positions at 3:30 PM ET.
- * Basketball trades are identified by ticker=SPY + option_expiry=today.
- * Runs 15 min before the regular scalp EOD (3:45 PM) to reduce assignment risk.
+ * Force-close any open basketball (0DTE SPY) positions at 3:30 PM ET (12:30 PM on
+ * early-close days). Runs 15 min before the regular scalp EOD to reduce assignment
+ * risk. Uses the shared scalp close path: per-trade lock + DB claim, sells only what
+ * IB holds (remaining contracts for a PARTIAL row), cancel/replace at the bid.
  */
 export async function closeBasketballPositionsEod(): Promise<void> {
   const sb          = getSupabase();
   const todayExpiry = getTodayExpiry();
-  const todayStart  = new Date();
-  todayStart.setHours(0, 0, 0, 0);
+  const todayStart  = etWallTimeToDate(getEtDateKey(), 0);
 
-  const { data: positions } = await sb
+  const { data: positions, error } = await sb
     .from('paper_trades')
-    .select('id, signal, option_strike, option_expiry, option_premium, option_contracts, ib_order_id')
+    .select(SCALP_ROW_COLUMNS)
     .eq('mode', 'OPTIONS_SCALP')
-    .eq('ticker', TICKER)            // only SPY basketball positions — not IWM/QQQ VWAP scalps
+    .eq('ticker', TICKER)
+    .like('notes', BASKETBALL_NOTES_LIKE)   // only basketball — SPY ORB/VWAP scalps close at the scalp EOD
     .eq('option_expiry', todayExpiry)
     .in('status', ['FILLED', 'PARTIAL'])
     .gte('opened_at', todayStart.toISOString());
 
+  if (error) {
+    console.error(`[Basketball] EOD close query failed — positions NOT closed: ${error.message}`);
+    return;
+  }
   if (!positions?.length) return;
 
-  console.log(`[Basketball] 3:30 PM EOD — closing ${positions.length} 0DTE position(s)`);
-
-  for (const pos of (positions as Array<{
-    id: string; signal: string;
-    option_strike: number; option_expiry: string;
-    option_premium: number; option_contracts: number | null; ib_order_id: number | null;
-  }>)) {
-    const right     = pos.signal === 'BUY' ? 'C' : 'P';
-    const contracts = pos.option_contracts ?? 1;
-
-    // Get current premium for P&L calculation
-    const q = await finnhubFetch<{ c?: number }>(
-      `${FINNHUB_BASE}/quote?symbol=${TICKER}&token=${FINNHUB_KEY}`,
-    );
-    const greeks = q?.c
-      ? await getOptionGreeksForContract(TICKER, pos.option_strike, pos.option_expiry, right, q.c)
-      : null;
-    const currentPremium = greeks?.mid ?? 0;
-    const premiumPaid    = pos.option_premium ?? 0;
-    const pnl            = (currentPremium - premiumPaid) * 100 * contracts;
-
-    console.log(
-      `[Basketball] EOD close ${TICKER} ${right === 'C' ? 'CALL' : 'PUT'} $${pos.option_strike} — `
-      + `current $${currentPremium.toFixed(2)}, paid $${premiumPaid.toFixed(2)}, `
-      + `${contracts} contract(s), P&L ≈ $${pnl.toFixed(2)}`,
-    );
-
-    // Sell via IB
-    let filled = false;
-    try {
-      const account = getDefaultAccount() ?? undefined;
-      const result  = await placeOptionsOrder({
-        symbol:     TICKER,
-        right,
-        strike:     pos.option_strike,
-        expiry:     pos.option_expiry,
-        contracts,
-        limitPrice: Math.max(currentPremium, 0.01),
-        action:     'SELL',
-        ...(account ? { account } : {}),
-      });
-      filled = !result.timedOut && (result.avgFillPrice ?? 0) > 0;
-    } catch (err) {
-      console.warn('[Basketball] IB sell failed:', err instanceof Error ? err.message : err);
-    }
-
-    // Only update DB if IB confirmed the fill — OR if premium is already $0 (will expire
-    // worthless regardless; no fill is possible on a worthless 0DTE contract).
-    if (!filled && currentPremium > 0) {
-      console.warn(
-        `[Basketball] No fill confirmed for ${TICKER} ${right} $${pos.option_strike} — `
-        + 'leaving FILLED, regular scalp manager will retry at 3:45 PM',
-      );
-      continue;
-    }
-
-    await sb
-      .from('paper_trades')
-      .update({
-        status:       'CLOSED',
-        close_reason:  filled ? 'eod_close' : 'expired_worthless',
-        closed_at:    new Date().toISOString(),
-        close_price:  currentPremium,
-        pnl,
-      })
-      .eq('id', pos.id);
-  }
+  console.log(`[Basketball] EOD — closing ${positions.length} 0DTE position(s)`);
+  await closeScalpRowsAtEod(positions as ScalpRow[], '[Basketball]');
 }

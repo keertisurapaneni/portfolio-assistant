@@ -21,7 +21,7 @@ are from the same person. The options scalp is his framework.
 
 The doc defines:
 - The exact entry framework (NTZ → ORB breakout → 200 SMA direction)
-- The exit strategy (partial at +50%, runner to break-even, full at +100%)
+- The exit strategy (partial at +50%, runner to break-even, full at +100%). Partial = half the contracts, rounded down; no partial under 2 contracts (user-approved Dec 10, 2026)
 - Key constants and their strategic meaning
 - What differs from his framework and why
 
@@ -49,6 +49,7 @@ These solve different jobs. Changing one never retires the other.
 
 - **0DTE / same-day expiry orders → DAY**
 - **Multi-day options (weeklies, wheel, LEAPs) → GTC** (unless caller overrides)
+- **Exception: scalp close orders are always DAY**, priced at the bid with cancel-and-replace until IB is flat; an unfilled weekly close is retried the next session (user-approved Dec 10, 2026)
 - Job answered: "How long does this resting order stay live?"
 - Implemented in `placeOptionsOrder` (`ib-connection.ts`). PR #486.
 

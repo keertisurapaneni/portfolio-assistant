@@ -19,27 +19,61 @@
  */
 
 import { getSupabase, createAutoTradeEvent } from './supabase.js';
-import { isConnected, placeOptionsOrder, cancelOrder, getDefaultAccount, resolveOptionConId } from '../ib-connection.js';
-import { findAtmStrike, getOptionGreeksForContract, type AtmPricingSource } from './options-chain.js';
+import {
+  isConnected, placeOptionsOrder, cancelOrder, getDefaultAccount, resolveOptionConId,
+  getNextOrderId, requestPositions, requestOpenOrders, getOrderExecFills,
+  type OptionsOrderResult, type PositionData,
+} from '../ib-connection.js';
+import { findAtmStrike, getOptionGreeksForContract, optionTradingClassFor, type AtmPricingSource } from './options-chain.js';
 import { fetchQuote, fetchIntradayBars, fetchDailyBars, type IntradayBar } from './yahoo-finance.js';
 import { detectVwapReclaim, fetchVwap, VWAP_RELIABLE_HOUR_ET } from './vwap.js';
+import {
+  getEtDateKey, getEtMinutes, etWallTimeToDate, getMarketCloseMinutesET, isRegularSessionOpen,
+  MARKET_OPEN_MINUTES_ET,
+} from './market-calendar.js';
 
 // ── Constants ────────────────────────────────────────────
 const MAX_SCALP_TRADES_PER_DAY = 5;
 const MAX_PREMIUM_PER_TRADE = 1_500;     // max $1,500 total premium for the trade (2 contracts × ask × 100). If 2 contracts exceed this, skip — never fall back to 1.
-const MAX_CONTRACTS = 2;                 // 2 contracts enables partial exits (sell 1 at first target, runner to break-even)
-const PARTIAL_TARGET_MULT = 1.5;         // sell 1st contract when premium up 50%, move stop on runner to break-even
+const MAX_CONTRACTS = 2;                 // 2 contracts enables partial exits (sell half at first target, runner to break-even)
+const PARTIAL_TARGET_MULT = 1.5;         // sell half when premium up 50%, move stop on runner to break-even
 const PROFIT_TARGET_MULT = 2.0;          // close all remaining when premium doubles
 const STOP_LOSS_MULT = 0.50;             // close all when premium halves (only before first partial)
 const MAX_SPREAD_MARKET_ORDER_PCT = 3;   // use market order only if spread < 3% of mid
-const LAST_ENTRY_HOUR_ET = 13;           // no new scalp entries after 1:30 PM ET
-const LAST_ENTRY_MIN_ET  = 30;
-const ORB_END_HOUR_ET    = 9;            // ORB forms during 9:30–9:45; no entries before 9:45
-const ORB_END_MIN_ET     = 45;
+const LAST_ENTRY_MINUTES_ET = 13 * 60 + 30;   // no new scalp entries after 1:30 PM ET
+const ENTRY_CUTOFF_BEFORE_CLOSE_MIN = 150;    // …or 2.5h before an early close (10:30 AM on 1 PM days)
+const MANAGE_CUTOFF_BEFORE_CLOSE_MIN = 35;    // 3:25 PM normally — EOD closes own open scalps after this
+const EOD_DEADLINE_BEFORE_CLOSE_MIN = 2;      // stop cancel/replace 2 min before the bell
+const EOD_ORDER_TIMEOUT_MS = 30_000;
+const CLOSE_ORDER_TIMEOUT_MS = 120_000;
+const ORB_START_MINUTES_ET = MARKET_OPEN_MINUTES_ET;  // ORB forms during 9:30–9:45; no entries before 9:45
+const ORB_END_MINUTES_ET   = MARKET_OPEN_MINUTES_ET + 15;
 const ORB_RETEST_BUFFER_PCT = 0.0015;   // retest buffer = 0.15% of ORB level (relative, not absolute)
                                         // SPY $752 → $1.13, TSLA $280 → $0.42, AMD $130 → $0.20
                                         // Was $0.15 fixed — at SPY $750 that's 0.02%, impossibly tight for 5-min bars
 const ORB_SMA200_PERIOD  = 200;          // 200-period SMA on 5-min bars — Kay Capitals direction filter (needs 5d range)
+
+/** Daily-cap filter: NULL close_reason (open trades) counts; reconcile covers and trigger ghosts don't. */
+export const SCALP_CAP_CLOSE_REASON_FILTER = 'close_reason.is.null,close_reason.not.in.(ib_reconciliation_cover,ib_fill_auto_created)';
+
+/** Last ET minute for new scalp entries: 1:30 PM, or 150 min before an early close. */
+export function scalpEntryCutoffMinutesET(d: Date = new Date()): number {
+  return Math.min(LAST_ENTRY_MINUTES_ET, getMarketCloseMinutesET(d) - ENTRY_CUTOFF_BEFORE_CLOSE_MIN);
+}
+
+const fmtEtMinutes = (m: number) => `${((Math.floor(m / 60) + 11) % 12) + 1}:${String(m % 60).padStart(2, '0')} ${m >= 720 ? 'PM' : 'AM'} ET`;
+
+/** UTC ms bounds of the 9:30–9:45 ET opening range on an ET date (YYYY-MM-DD). */
+export function orbWindowMs(dateKey: string = getEtDateKey()): { startMs: number; endMs: number } {
+  return {
+    startMs: etWallTimeToDate(dateKey, ORB_START_MINUTES_ET).getTime(),
+    endMs: etWallTimeToDate(dateKey, ORB_END_MINUTES_ET).getTime(),
+  };
+}
+
+function todayStartIso(): string {
+  return etWallTimeToDate(getEtDateKey(), 0).toISOString();
+}
 
 // ── NTZ / ORB helpers ────────────────────────────────────
 
@@ -54,12 +88,11 @@ async function fetchNtz(ticker: string): Promise<{ ntzTop: number; ntzBottom: nu
     fetchDailyBars(ticker, '5d'),
   ]);
 
-  // Pre-market high/low: bars before 9:30 AM ET (Unix: today 13:30 UTC)
+  // Pre-market high/low: bars before 9:30 AM ET
   if (!preBars?.length) return null;
-  const todayEt = new Date();
-  const marketOpenUtc = new Date();
-  marketOpenUtc.setUTCHours(13, 30, 0, 0); // 9:30 AM ET = 13:30 UTC
-  const preMarketBars = preBars.filter(b => b.timestamp * 1000 < marketOpenUtc.getTime());
+  const todayKey = getEtDateKey();
+  const { startMs: marketOpenMs } = orbWindowMs(todayKey);
+  const preMarketBars = preBars.filter(b => b.timestamp * 1000 < marketOpenMs);
   if (!preMarketBars.length) return null;
 
   const preHigh = Math.max(...preMarketBars.map(b => b.high));
@@ -67,7 +100,7 @@ async function fetchNtz(ticker: string): Promise<{ ntzTop: number; ntzBottom: nu
 
   // Yesterday's high/low from daily bars
   if (!dailyBars?.length || dailyBars.length < 2) return null;
-  const todayDateStr = todayEt.toISOString().slice(0, 10).replace(/-/g, '');
+  const todayDateStr = todayKey.replace(/-/g, '');
   const yesterday = dailyBars.filter(b => b.date < todayDateStr).at(-1);
   if (!yesterday) return null;
 
@@ -86,15 +119,10 @@ async function fetchOrb(ticker: string): Promise<{ orbHigh: number; orbLow: numb
   const bars = await fetchIntradayBars(ticker, '5m', '1d', false);
   if (!bars?.length) return null;
 
-  // 9:30–9:45 AM ET = 13:30–13:45 UTC
-  const orbStart = new Date();
-  orbStart.setUTCHours(13, 30, 0, 0);
-  const orbEnd = new Date();
-  orbEnd.setUTCHours(13, 45, 0, 0);
-
+  const { startMs, endMs } = orbWindowMs();
   const orbBars = bars.filter(b => {
     const ts = b.timestamp * 1000;
-    return ts >= orbStart.getTime() && ts < orbEnd.getTime();
+    return ts >= startMs && ts < endMs;
   });
   if (orbBars.length < 2) return null; // need at least 2 5-min bars (9:30 and 9:35)
 
@@ -122,10 +150,9 @@ function detectOrbSetup(
   currentPrice: number,
   ticker?: string,
 ): { direction: 'C' | 'P'; breakoutVol: number; retestVol: number } | null {
-  // Only look at bars after ORB formation (after 9:45 AM ET = timestamp > 13:45 UTC)
-  const orbEndUtc = new Date();
-  orbEndUtc.setUTCHours(13, 45, 0, 0);
-  const postOrbBars = bars.filter(b => b.timestamp * 1000 >= orbEndUtc.getTime());
+  // Only look at bars after ORB formation (after 9:45 AM ET)
+  const { endMs: orbEndMs } = orbWindowMs();
+  const postOrbBars = bars.filter(b => b.timestamp * 1000 >= orbEndMs);
   if (postOrbBars.length < 3) return null;
 
   // Compute relative retest buffers (0.15% of ORB level)
@@ -221,19 +248,6 @@ function get5mSmaDirection(bars: IntradayBar[], currentPrice: number): 'C' | 'P'
 }
 
 /**
- * Parse an option expiry string (YYYYMMDD or YYYY-MM-DD) to a local Date at midnight.
- * Returns null if the format is unrecognised.
- */
-function parseExpiryDate(expiry: string): Date | null {
-  const cleaned = expiry.replace(/-/g, '');
-  if (!/^\d{8}$/.test(cleaned)) return null;
-  const y = parseInt(cleaned.slice(0, 4), 10);
-  const m = parseInt(cleaned.slice(4, 6), 10) - 1;
-  const d = parseInt(cleaned.slice(6, 8), 10);
-  return new Date(y, m, d);
-}
-
-/**
  * Return today's expiry date as YYYYMMDD — 0DTE (same-day expiration).
  *
  * Kay Capitals (Somesh) explicitly uses "same day expiration contracts on SPY."
@@ -289,18 +303,18 @@ function getTodayExpiry(): string {
 export async function runOptionScalpScan(): Promise<void> {
   const sb = getSupabase();
   const nowET = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
-  const etHour = nowET.getHours();
-  const etMin  = nowET.getMinutes();
+  const etMinutes = getEtMinutes();
 
   // Wait for ORB to form — no entries before 9:45 AM ET
-  if (etHour < ORB_END_HOUR_ET || (etHour === ORB_END_HOUR_ET && etMin < ORB_END_MIN_ET)) {
+  if (etMinutes < ORB_END_MINUTES_ET) {
     console.log('[Options Scalp] Before 9:45 AM ET — waiting for ORB to form');
     return;
   }
 
-  // 90-minute rule removed — entries allowed 9:45 AM–1:30 PM ET
-  if (etHour > LAST_ENTRY_HOUR_ET || (etHour === LAST_ENTRY_HOUR_ET && etMin >= LAST_ENTRY_MIN_ET)) {
-    console.log('[Options Scalp] Past 1:30 PM ET — no new entries');
+  // 90-minute rule removed — entries allowed 9:45 AM–1:30 PM ET (earlier on early-close days)
+  const entryCutoff = scalpEntryCutoffMinutesET();
+  if (etMinutes >= entryCutoff) {
+    console.log(`[Options Scalp] Past ${fmtEtMinutes(entryCutoff)} — no new entries`);
     return;
   }
 
@@ -312,16 +326,16 @@ export async function runOptionScalpScan(): Promise<void> {
 
   // Daily cap check — only count trades that actually filled or are still live.
   // CANCELLED/REJECTED trades (e.g. IB code-200 rejections) must not consume a slot —
-  // a failed order attempt is not a trade. Also exclude ib_reconciliation_cover records.
-  const todayStart = new Date();
-  todayStart.setHours(0, 0, 0, 0);
+  // a failed order attempt is not a trade. Also exclude ib_reconciliation_cover records
+  // and ib_fill_auto_created ghosts.
+  const todayStart = todayStartIso();
   const { data: todayTrades } = await sb
     .from('paper_trades')
     .select('id')
     .eq('mode', 'OPTIONS_SCALP')
-    .neq('close_reason', 'ib_reconciliation_cover')
+    .or(SCALP_CAP_CLOSE_REASON_FILTER)
     .not('status', 'in', '(CANCELLED,REJECTED,EXPIRED)')
-    .gte('opened_at', todayStart.toISOString());
+    .gte('opened_at', todayStart);
   const usedToday = (todayTrades ?? []).length;
   if (usedToday >= MAX_SCALP_TRADES_PER_DAY) {
     console.log(`[Options Scalp] Daily cap reached (${usedToday}/${MAX_SCALP_TRADES_PER_DAY})`);
@@ -365,7 +379,7 @@ export async function runOptionScalpScan(): Promise<void> {
       .eq('mode', 'OPTIONS_SCALP')
       .eq('ticker', ticker)
       .in('status', ['SUBMITTED', 'FILLED', 'PARTIAL'])
-      .gte('opened_at', todayStart.toISOString());
+      .gte('opened_at', todayStart);
     if (existing?.length) continue;
 
     // ── Get quote + 5-min bars ───────────────────────────────────────────────
@@ -516,11 +530,11 @@ const VWAP_STOCK_WEEKLY_UNIVERSE = ['AMD', 'PLTR', 'NVDA'];
 export async function runVwapRetestScalpScan(): Promise<void> {
   // Only reliable after 10 AM ET; no new entries after 1:30 PM ET
   const nowET = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
-  const etHour = nowET.getHours();
-  const etMin  = nowET.getMinutes();
-  if (etHour < VWAP_RELIABLE_HOUR_ET) return;
-  if (etHour > LAST_ENTRY_HOUR_ET || (etHour === LAST_ENTRY_HOUR_ET && etMin >= LAST_ENTRY_MIN_ET)) {
-    console.log('[VWAP Scalp] Past 1:30 PM ET — no new entries');
+  const etMinutes = getEtMinutes();
+  if (etMinutes < VWAP_RELIABLE_HOUR_ET * 60) return;
+  const entryCutoff = scalpEntryCutoffMinutesET();
+  if (etMinutes >= entryCutoff) {
+    console.log(`[VWAP Scalp] Past ${fmtEtMinutes(entryCutoff)} — no new entries`);
     return;
   }
 
@@ -530,19 +544,19 @@ export async function runVwapRetestScalpScan(): Promise<void> {
   }
 
   const sb = getSupabase();
-  const todayStart = new Date();
-  todayStart.setHours(0, 0, 0, 0);
+  const todayStart = todayStartIso();
 
   // Combined daily cap — VWAP retests count toward the same limit.
   // Only count filled/live trades — CANCELLED/REJECTED (e.g. IB code-200 failures)
-  // must not consume a slot. Also exclude ib_reconciliation_cover records.
+  // must not consume a slot. Also exclude ib_reconciliation_cover records and
+  // ib_fill_auto_created ghosts.
   const { data: todayTrades } = await sb
     .from('paper_trades')
     .select('id')
     .eq('mode', 'OPTIONS_SCALP')
-    .neq('close_reason', 'ib_reconciliation_cover')
+    .or(SCALP_CAP_CLOSE_REASON_FILTER)
     .not('status', 'in', '(CANCELLED,REJECTED,EXPIRED)')
-    .gte('opened_at', todayStart.toISOString());
+    .gte('opened_at', todayStart);
   const usedToday = (todayTrades ?? []).length;
   if (usedToday >= MAX_SCALP_TRADES_PER_DAY) {
     console.log(`[VWAP Scalp] Daily cap reached (${usedToday}/${MAX_SCALP_TRADES_PER_DAY})`);
@@ -580,7 +594,7 @@ export async function runVwapRetestScalpScan(): Promise<void> {
       .eq('mode', 'OPTIONS_SCALP')
       .eq('ticker', ticker)
       .in('status', ['SUBMITTED', 'FILLED', 'PARTIAL'])
-      .gte('opened_at', todayStart.toISOString());
+      .gte('opened_at', todayStart);
     if (existing?.length) continue;
 
     // Check both directions — whichever reclaim/breakdown is active
@@ -710,7 +724,10 @@ async function executeScalp(p: ScalpParams): Promise<boolean> {
   const account = getDefaultAccount() ?? undefined;
 
   // Gate 1: IB must resolve the exact option (kills invented interval-strike contracts).
-  const resolved = await resolveOptionConId(p.ticker, p.right, p.strike, p.expiry);
+  // exactExpiry: a 0DTE request must never silently become 1DTE.
+  const resolved = await resolveOptionConId(p.ticker, p.right, p.strike, p.expiry, undefined, {
+    exactExpiry: true, preferTradingClass: p.ticker,
+  });
   if (!resolved) {
     await logScalpSkip(p.ticker, `no IB security definition for $${p.strike}${p.right} ${p.expiry}`, {
       strike: p.strike, expiry: p.expiry, right: p.right, pricingSource: p.pricingSource,
@@ -777,24 +794,15 @@ async function executeScalp(p: ScalpParams): Promise<boolean> {
     return false;
   }
 
-  if (result.timedOut || !result.avgFillPrice || result.avgFillPrice <= 0) {
-    // Cancel so the DAY/GTC order cannot ghost-fill overnight with no DB row.
-    if (result.orderId && isConnected()) {
-      try {
-        cancelOrder(result.orderId);
-        console.log(`[Options Scalp] ${p.ticker} — cancelled IB order #${result.orderId} (no fill)`);
-      } catch (cancelErr) {
-        console.warn(
-          `[Options Scalp] ${p.ticker} — cancel IB #${result.orderId} failed:`,
-          cancelErr instanceof Error ? cancelErr.message : cancelErr,
-        );
-      }
-    }
+  const fill = await settleEntryOrder(result, p.contracts, p.ticker);
+  if (!fill) {
     await logScalpSkip(p.ticker, 'no fill (timed out)', {
       strike: p.strike, expiry: resolved.resolvedExpiry, orderId: result.orderId,
     });
     return false;
   }
+  const contracts = fill.filledQty;
+  const fillPrice = fill.avgFillPrice;
 
   const notes = p.entryType === 'vwap_retest'
     ? `[SCALP] Buy ${p.right === 'C' ? 'call' : 'put'}: $${p.strike} exp ${resolved.resolvedExpiry} — VWAP retest @ $${(p.vwap ?? 0).toFixed(2)}`
@@ -810,19 +818,20 @@ async function executeScalp(p: ScalpParams): Promise<boolean> {
       mode:             'OPTIONS_SCALP',
       signal:           p.signal,
       entry_price:      p.price,
-      quantity:         p.contracts,
-      position_size:    Math.round(result.avgFillPrice * 100 * p.contracts),
+      quantity:         contracts,
+      position_size:    Math.round(fillPrice * 100 * contracts),
       status:           'FILLED',
-      fill_price:       result.avgFillPrice,
+      fill_price:       fillPrice,
       filled_at:        new Date().toISOString(),
       ib_order_id:      result.orderId,
       option_strike:    p.strike,
       option_expiry:    resolved.resolvedExpiry,
-      option_premium:   result.avgFillPrice,
-      option_contracts: p.contracts,
+      option_premium:   fillPrice,
+      option_contracts: contracts,
       option_delta:     delta,
       notes,
       scanner_reason:   scannerReason,
+      metadata:         { con_id: resolved.conId, strategy: p.entryType ?? 'orb', contracts_requested: p.contracts },
     })
     .select('id')
     .single();
@@ -836,9 +845,9 @@ async function executeScalp(p: ScalpParams): Promise<boolean> {
       action: 'failed',
       source: 'scanner',
       mode: 'OPTIONS_SCALP',
-      message: `CRITICAL: scalp FILLED in IB #${result.orderId} @ $${result.avgFillPrice.toFixed(2)} but paper_trades insert failed — link manually`,
+      message: `CRITICAL: scalp FILLED ${contracts}x in IB #${result.orderId} @ $${fillPrice.toFixed(2)} but paper_trades insert failed — link manually`,
       metadata: {
-        orderId: result.orderId, fillPrice: result.avgFillPrice,
+        orderId: result.orderId, fillPrice, contracts,
         strike: p.strike, expiry: resolved.resolvedExpiry, right: p.right, conId: resolved.conId,
         dbError: error?.message ?? 'unknown',
       },
@@ -846,7 +855,7 @@ async function executeScalp(p: ScalpParams): Promise<boolean> {
     return false;
   }
 
-  console.log(`[Options Scalp] ✅ ${p.ticker} ${p.right === 'C' ? 'CALL' : 'PUT'} $${p.strike} @ $${result.avgFillPrice.toFixed(2)} | IB #${result.orderId}`);
+  console.log(`[Options Scalp] ✅ ${p.ticker} ${p.right === 'C' ? 'CALL' : 'PUT'} $${p.strike} ${contracts}/${p.contracts}x @ $${fillPrice.toFixed(2)} | IB #${result.orderId}`);
 
   createAutoTradeEvent({
     ticker:     p.ticker,
@@ -855,9 +864,9 @@ async function executeScalp(p: ScalpParams): Promise<boolean> {
     source:     'scanner',
     mode:       'OPTIONS_SCALP',
     message: p.entryType === 'vwap_retest'
-      ? `📈 Scalp ${p.right === 'C' ? 'CALL' : 'PUT'} $${p.strike} exp ${resolved.resolvedExpiry} @ $${result.avgFillPrice.toFixed(2)} — VWAP retest (${p.right === 'C' ? 'bounce' : 'breakdown'}) @ $${(p.vwap ?? 0).toFixed(2)}`
-      : `📈 Scalp ${p.right === 'C' ? 'CALL' : 'PUT'} $${p.strike} exp ${resolved.resolvedExpiry} @ $${result.avgFillPrice.toFixed(2)} — intraday ${p.intradayMovePct > 0 ? '+' : ''}${p.intradayMovePct.toFixed(1)}%`,
-    metadata:   { strike: p.strike, expiry: resolved.resolvedExpiry, premium: result.avgFillPrice, delta, right: p.right, conId: resolved.conId },
+      ? `📈 Scalp ${p.right === 'C' ? 'CALL' : 'PUT'} $${p.strike} exp ${resolved.resolvedExpiry} @ $${fillPrice.toFixed(2)} — VWAP retest (${p.right === 'C' ? 'bounce' : 'breakdown'}) @ $${(p.vwap ?? 0).toFixed(2)}`
+      : `📈 Scalp ${p.right === 'C' ? 'CALL' : 'PUT'} $${p.strike} exp ${resolved.resolvedExpiry} @ $${fillPrice.toFixed(2)} — intraday ${p.intradayMovePct > 0 ? '+' : ''}${p.intradayMovePct.toFixed(1)}%`,
+    metadata:   { strike: p.strike, expiry: resolved.resolvedExpiry, premium: fillPrice, contracts, delta, right: p.right, conId: resolved.conId },
   }).catch(() => {});
 
   return true;
@@ -908,65 +917,575 @@ function trailRunnerStop(
   return null;
 }
 
-// ── ITM-at-expiry handling ────────────────────────────────
+// ── Pure exit / sizing helpers ────────────────────────────
+
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const ymd = (s: string) => s.replace(/-/g, '');
+const round2 = (n: number) => Math.round(n * 100) / 100;
+const OPEN_STATUSES = ['FILLED', 'PARTIAL'];
+
+export interface ScalpRow {
+  id: string;
+  ticker: string;
+  signal: string;
+  status: string;
+  option_strike: number;
+  option_expiry: string;
+  option_premium: number | null;
+  option_contracts: number | null;
+  quantity: number | null;
+  ib_close_order_id: string | null;
+  metadata: Record<string, unknown> | null;
+  filled_at: string | null;
+  notes: string | null;
+}
+
+export const SCALP_ROW_COLUMNS =
+  'id, ticker, signal, status, option_strike, option_expiry, option_premium, option_contracts, quantity, ib_close_order_id, metadata, filled_at, notes';
+
+/** Scalps are long premium: BUY = call, SELL = put. */
+export const scalpRight = (signal: string): 'C' | 'P' => (signal === 'BUY' ? 'C' : 'P');
+
+/** Contracts the row still holds — option_contracts until a close has filled part of it. */
+export function scalpContractsRemaining(
+  row: Pick<ScalpRow, 'status' | 'option_contracts' | 'quantity' | 'metadata'>,
+): number {
+  const total = row.option_contracts ?? row.quantity ?? 1;
+  const rem = (row.metadata ?? {}).contracts_remaining;
+  if (row.status === 'PARTIAL' && typeof rem === 'number' && rem >= 0) return Math.min(rem, total);
+  return total;
+}
+
+/** First-target partial size: half (rounded down); none when fewer than 2 remain. */
+export function partialContracts(remaining: number): number {
+  return remaining >= 2 ? Math.floor(remaining / 2) : 0;
+}
+
+/** Never sell more than wanted, more than the row holds, or more than IB holds. */
+export function planSellQty(desired: number, remaining: number, held: number): number {
+  return Math.max(0, Math.floor(Math.min(desired, remaining, held)));
+}
+
+/** Round a sell limit DOWN to the option tick ($0.05 at/above $3, else $0.01), min $0.01. */
+export function floorToTick(px: number): number {
+  const tick = px >= 3 ? 0.05 : 0.01;
+  return Math.max(0.01, round2(Math.floor(px / tick + 1e-9) * tick));
+}
+
+/** A tradeable two-sided quote, or null. Thresholds must not act on model prices or one-sided books. */
+export function liveQuote(g: { bid: number; ask: number } | null | undefined): { bid: number; ask: number; mid: number } | null {
+  if (!g || !(g.bid > 0) || !(g.ask > 0) || g.ask < g.bid) return null;
+  return { bid: g.bid, ask: g.ask, mid: (g.bid + g.ask) / 2 };
+}
+
+/** Kay Capitals exits on raw mid: partial at +50%, full at +100%, stop at −50% before any partial. */
+export function decideScalpExit(i: {
+  premiumPaid: number; mid: number; isPartial: boolean; remaining: number;
+}): { reason: string; contracts: number; partial: boolean } | null {
+  if (!(i.premiumPaid > 0) || i.remaining <= 0) return null;
+  const partialQty = i.isPartial ? 0 : partialContracts(i.remaining);
+  if (partialQty > 0 && i.mid >= i.premiumPaid * PARTIAL_TARGET_MULT) {
+    return { reason: 'partial_profit', contracts: partialQty, partial: true };
+  }
+  if (i.mid >= i.premiumPaid * PROFIT_TARGET_MULT) {
+    return { reason: 'profit_target', contracts: i.remaining, partial: false };
+  }
+  if (!i.isPartial && i.mid <= i.premiumPaid * STOP_LOSS_MULT) {
+    return { reason: 'stop_loss', contracts: i.remaining, partial: false };
+  }
+  return null;
+}
+
+/** EOD cancel/replace ladder: start at `base` (bid), step down max(1 tick, 5%) per re-price. */
+export function eodSellLimit(base: number, step: number): number {
+  const dec = Math.max(base >= 3 ? 0.05 : 0.01, base * 0.05);
+  return floorToTick(Math.max(0.01, base - dec * step));
+}
+
+/** Expiry-day limit with no option quote: intrinsic − $0.05 from the stock price, min $0.01. */
+export function expiryDaySellLimit(right: 'C' | 'P', strike: number, stockPrice: number): number {
+  const intrinsic = Math.max(0, right === 'C' ? stockPrice - strike : strike - stockPrice);
+  return floorToTick(Math.max(0.01, intrinsic - 0.05));
+}
+
+export function applyCloseFill(
+  s: { remaining: number; realized: number; premiumPaid: number },
+  filledQty: number,
+  avgPx: number,
+): { sold: number; remaining: number; realized: number } {
+  const sold = Math.max(0, Math.min(filledQty, s.remaining));
+  return { sold, remaining: s.remaining - sold, realized: s.realized + (avgPx - s.premiumPaid) * 100 * sold };
+}
 
 /**
- * Handle an ITM scalp option whose live Greeks are unavailable at/near expiry.
- *
- * Root cause this fixes (TSLL Jul-10 orphan; same disease as the Jun-5 -$2,559 loss):
- * when IB drops a dying 0DTE contract from its chain, `getOptionGreeksForContract`
- * returns null. The old code then passed `closePremium = 0` to `closeScalpPosition`,
- * which treats $0-on-expiry-day as "worthless → no sell needed" and places NO order.
- * An ITM option left unsold is auto-exercised by OCC into a stock position (200 shares
- * per 2 calls). That stock then orphans — `reconcileIBLongs` never auto-closes longs —
- * and the scalp's pnl stays null forever.
- *
- * Fix: if the contract is still tradeable today (expiry === today ET), SELL it at its
- * intrinsic value with a real IB order. Intrinsic is the arbitrage floor near expiry,
- * so an aggressive limit reliably fills and we capture cash instead of taking delivery.
- * Only when the contract is already gone (expiry < today — we missed the intraday close
- * on a prior day, so OCC has already exercised it) do we fall back to `auto_exercised`.
+ * Long contracts IB holds for one option. Matches conId when we stored it, else
+ * symbol + right + strike + expiry (±1 day only if that is the single candidate).
+ * Deduped per account+conId: overlapping reqPositions calls replay the same rows.
  */
-async function closeItmScalpAtExpiry(
-  tradeId: string,
-  ticker: string,
-  right: 'C' | 'P',
-  strike: number,
-  expiry: string,
-  stockPrice: number,
-  premiumPaid: number,
-  contractsToSell: number,
-  meta: Record<string, unknown>,
-): Promise<void> {
-  const intrinsic = right === 'C' ? stockPrice - strike : strike - stockPrice;
-  const sellPx = parseFloat(intrinsic.toFixed(2));
-  const expiryDate = parseExpiryDate(expiry ?? '');
-  const todayEt = new Date();
-  todayEt.setHours(0, 0, 0, 0);
-  const contractGone = !expiryDate || expiryDate < todayEt;
+export function findHeldContracts(
+  positions: PositionData[],
+  spec: { symbol: string; right: 'C' | 'P'; strike: number; expiry: string; conId?: number | null },
+): { held: number; conId: number | null } {
+  const sym = spec.symbol.toUpperCase();
+  const byKey = new Map<string, PositionData>();
+  for (const p of positions) {
+    if (p.secType !== 'OPT' || (p.symbol ?? '').toUpperCase() !== sym) continue;
+    byKey.set(`${p.account}:${p.conId || `${p.right}${p.strike}${p.expiry}`}`, p);
+  }
+  const opts = [...byKey.values()];
+  const target = ymd(spec.expiry);
+  const dayDiff = (e: string) => {
+    const t = (s: string) => Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8));
+    return Math.abs(t(ymd(e)) - t(target)) / 86_400_000;
+  };
+  const sameSeries = (p: PositionData) => p.right === spec.right && Math.abs((p.strike ?? NaN) - spec.strike) < 0.001;
 
-  // Sell only if the contract still trades today AND intrinsic rounds to a real (>= $0.01)
-  // limit. Sub-cent ITM can't be sold above its worth, so it falls through to auto_exercise
-  // (the resulting stock is effectively break-even, negligible harm).
-  if (!contractGone && sellPx >= 0.01) {
-    console.log(`[Options Scalp] ${ticker} — ITM at expiry, Greeks null → selling ${contractsToSell}x at intrinsic $${sellPx.toFixed(2)} (stock $${stockPrice.toFixed(2)} vs $${strike}${right}) to AVOID auto-exercise into stock`);
-    await closeScalpPosition(
-      tradeId, ticker, right, strike, expiry,
-      sellPx, premiumPaid, 'eod_close',
-      { contractsToSell, existingMeta: meta },
-    );
-    return;
+  let matches = spec.conId ? opts.filter(p => p.conId === spec.conId) : [];
+  if (!matches.length) matches = opts.filter(p => sameSeries(p) && ymd(p.expiry ?? '') === target);
+  if (!matches.length) {
+    const near = opts.filter(p => sameSeries(p) && p.expiry && dayDiff(p.expiry) <= 1);
+    if (near.length === 1) matches = near;
+  }
+  const held = matches.reduce((s, p) => s + Math.max(0, p.position), 0);
+  const best = matches.filter(p => p.position > 0).sort((a, b) => b.position - a.position)[0];
+  return { held, conId: best?.conId || null };
+}
+
+// ── IB order settlement ───────────────────────────────────
+
+/**
+ * Cancel an order and wait until IB no longer lists it as working, so no fill can
+ * land after we read ib_fills. False if IB still shows it working after ~12s.
+ */
+async function cancelAndConfirm(orderId: number, tag: string): Promise<boolean> {
+  if (!isConnected()) return false;
+  try {
+    cancelOrder(orderId);
+  } catch (err) {
+    console.warn(`${tag} — cancel IB #${orderId} failed: ${err instanceof Error ? err.message : err}`);
+  }
+  for (let i = 0; i < 6; i++) {
+    await sleep(2_000);
+    const open = await requestOpenOrders().catch(() => null);
+    if (open && !open.some(o => o.orderId === orderId && !/^(Cancelled|ApiCancelled|Filled|Inactive)$/.test(o.status))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Executions for an order once execDetails inserts have landed (two reads 1.5s apart). */
+async function readSettledFills(orderId: number): Promise<{ filledQty: number; avgFillPrice: number } | null> {
+  const first = await getOrderExecFills(orderId);
+  await sleep(1_500);
+  const second = await getOrderExecFills(orderId);
+  if (!first || !second) return second ?? first;
+  return second.filledQty >= first.filledQty ? second : first;
+}
+
+/**
+ * What a BUY actually filled. A timed-out entry (including a 1-of-2 partial) is
+ * cancelled first and its executions read from ib_fills — any filled quantity must
+ * get a paper_trades row, or IB holds an untracked long.
+ */
+export async function settleEntryOrder(
+  result: OptionsOrderResult,
+  requested: number,
+  ticker: string,
+): Promise<{ filledQty: number; avgFillPrice: number } | null> {
+  const tag = `[Options Scalp] ${ticker}`;
+  if (!result.timedOut && result.avgFillPrice > 0) {
+    const qty = result.filledQty > 0 ? Math.min(result.filledQty, requested) : requested;
+    return { filledQty: qty, avgFillPrice: result.avgFillPrice };
+  }
+  if (!result.orderId) return null;
+
+  const confirmed = await cancelAndConfirm(result.orderId, tag);
+  const fills = await readSettledFills(result.orderId);
+  if (!confirmed || !fills) {
+    createAutoTradeEvent({
+      ticker, event_type: 'error', action: 'failed', source: 'scanner', mode: 'OPTIONS_SCALP',
+      message: `CRITICAL: scalp entry IB #${result.orderId} timed out and ${!confirmed ? 'IB did not confirm the cancel' : 'ib_fills could not be read'} — check IB for an untracked long`,
+      metadata: { orderId: result.orderId, requested, filledSoFar: fills?.filledQty ?? null },
+    }).catch(() => {});
+  }
+  if (!fills || fills.filledQty <= 0) return null;
+  const qty = Math.min(fills.filledQty, requested);
+  console.warn(`${tag} — entry IB #${result.orderId} timed out with ${qty}/${requested} filled @ $${fills.avgFillPrice.toFixed(2)} — recording the filled quantity`);
+  return { filledQty: qty, avgFillPrice: fills.avgFillPrice };
+}
+
+// ── Close: one path for the manager, EOD sweep and basketball ──
+
+interface PendingClose {
+  order_id: number;
+  qty: number;
+  reason: string;
+  partial: boolean;
+  limit: number;
+  placed_at: string;
+  /** Another caller may cancel/settle the order only after this. */
+  expires_at: string;
+}
+
+export type CloseOutcome = 'closed' | 'partial' | 'pending' | 'busy' | 'skipped' | 'failed';
+
+export interface CloseRequest {
+  /** Contracts wanted; capped at the row's remaining and at what IB holds. Default: all remaining. */
+  contracts?: number;
+  /** Sell limit — price it off the bid. */
+  limitPrice: number;
+  reason: string;
+  /** First-target partial: the rest becomes a break-even runner. */
+  partial?: boolean;
+  /** Expiry day or later: book a write-off when IB holds none (never while IB still holds it). */
+  writeOffIfFlat?: boolean;
+  writeOffReason?: 'expired_worthless' | 'auto_exercised';
+  timeoutMs?: number;
+}
+
+const _closeLocks = new Set<string>();
+const _inFlightCloseOrders = new Set<number>();
+const _timedOutCloseOrders = new Set<number>();
+const _eodInProgress = new Set<string>();
+
+async function withCloseLock<T>(tradeId: string, fn: () => Promise<T>): Promise<T | 'busy'> {
+  if (_closeLocks.has(tradeId)) return 'busy';
+  _closeLocks.add(tradeId);
+  try {
+    return await fn();
+  } finally {
+    _closeLocks.delete(tradeId);
+  }
+}
+
+async function loadScalpRow(id: string): Promise<ScalpRow | null> {
+  const { data, error } = await getSupabase().from('paper_trades').select(SCALP_ROW_COLUMNS).eq('id', id).maybeSingle();
+  if (error) throw new Error(`load ${id}: ${error.message}`);
+  return (data as ScalpRow | null) ?? null;
+}
+
+function withoutPending(meta: Record<string, unknown>): Record<string, unknown> {
+  const rest = { ...meta };
+  delete rest.pending_close;
+  return rest;
+}
+
+/** Merge into metadata under the close lock so a concurrent claim's pending_close isn't overwritten. */
+async function patchScalpMetadata(id: string, patch: Record<string, unknown>): Promise<void> {
+  await withCloseLock(id, async () => {
+    const row = await loadScalpRow(id);
+    if (!row || !OPEN_STATUSES.includes(row.status)) return;
+    await getSupabase().from('paper_trades').update({ metadata: { ...(row.metadata ?? {}), ...patch } }).eq('id', id);
+  });
+}
+
+function scalpAlert(ticker: string, eventType: 'error' | 'warning', message: string, metadata: Record<string, unknown>): void {
+  createAutoTradeEvent({ ticker, event_type: eventType, action: 'failed', source: 'scanner', mode: 'OPTIONS_SCALP', message, metadata })
+    .catch(() => {});
+}
+
+/**
+ * Sell-to-close under a per-trade lock. Steps: settle any earlier close order
+ * (cancel, then book its fills), cap the quantity at IB's held contracts, claim the
+ * row by moving ib_close_order_id off the value we read (a second caller's update
+ * matches nothing), place with that pre-allocated id, then book the actual fill.
+ * A timeout leaves the status unchanged and the stamp in place for the ib_fills trigger.
+ */
+export async function closeScalpPosition(tradeId: string, req: CloseRequest): Promise<CloseOutcome> {
+  return withCloseLock(tradeId, async () => {
+    try {
+      return await closeScalpPositionLocked(tradeId, req);
+    } catch (err) {
+      console.error(`[Options Scalp] close ${tradeId} [${req.reason}] errored — left as is: ${err instanceof Error ? err.message : err}`);
+      return 'busy' as const;
+    }
+  });
+}
+
+async function closeScalpPositionLocked(tradeId: string, req: CloseRequest): Promise<CloseOutcome> {
+  const loaded = await loadScalpRow(tradeId);
+  if (!loaded) return 'skipped';
+  if (!OPEN_STATUSES.includes(loaded.status)) return 'closed';
+
+  const settled = await settlePendingClose(loaded);
+  if (settled === 'busy' || settled === 'closed') return settled;
+  const row = settled;
+
+  const tag = `[Options Scalp] ${row.ticker}`;
+  const right = scalpRight(row.signal);
+  const label = `${right === 'C' ? 'CALL' : 'PUT'} $${row.option_strike}`;
+  const meta = row.metadata ?? {};
+  const remaining = scalpContractsRemaining(row);
+  const expiry = ymd(row.option_expiry ?? '');
+  const today = ymd(getEtDateKey());
+
+  if (!isConnected()) {
+    console.warn(`${tag} — IB disconnected, cannot close [${req.reason}], leaving open`);
+    return 'busy';
+  }
+  let positions: PositionData[];
+  try {
+    positions = await requestPositions();
+  } catch (err) {
+    console.warn(`${tag} — IB positions unavailable (${err instanceof Error ? err.message : err}), leaving open`);
+    return 'busy';
+  }
+  if (!positions.length) {
+    console.warn(`${tag} — IB returned an empty position snapshot; not trusting it, leaving open`);
+    return 'busy';
   }
 
-  // Contract already expired on a prior day — untradeable, OCC has already exercised it
-  // into stock. We can no longer avoid the delivery; mark auto_exercised and surface it
-  // loudly for manual reconciliation (the resulting long/short is NOT auto-closed).
-  console.log(`[Options Scalp] ${ticker} — ITM but contract already expired ${expiry} (missed intraday close) → auto_exercised; ${right === 'C' ? 'LONG' : 'SHORT'} stock created in IB needs manual reconciliation`);
-  await closeScalpPosition(
-    tradeId, ticker, right, strike, expiry,
-    0, premiumPaid, 'auto_exercised',
-    { contractsToSell, existingMeta: meta },
-  );
+  const { held, conId } = findHeldContracts(positions, {
+    symbol: row.ticker, right, strike: row.option_strike, expiry,
+    conId: typeof meta.con_id === 'number' ? meta.con_id : null,
+  });
+
+  if (held <= 0) {
+    if (req.writeOffIfFlat && expiry <= today) {
+      await writeOffScalp(row, req.writeOffReason ?? 'expired_worthless', remaining);
+      return 'closed';
+    }
+    console.error(`${tag} — DB has ${remaining}x ${label} ${expiry} open but IB holds none; not selling [${req.reason}]`);
+    scalpAlert(row.ticker, 'error', `Scalp ${label} ${expiry} open in DB (${remaining}x) but IB holds none — not selling; needs review`, {
+      tradeId, reason: req.reason, expiry, strike: row.option_strike, right,
+    });
+    return 'skipped';
+  }
+  if (expiry < today) {
+    scalpAlert(row.ticker, 'error', `CRITICAL: scalp ${label} expired ${expiry} but IB still holds ${held}x — manual review`, {
+      tradeId, expiry, held,
+    });
+    return 'skipped';
+  }
+  if (!isRegularSessionOpen()) {
+    scalpAlert(row.ticker, 'warning', `Scalp ${label} close [${req.reason}] deferred — market closed, IB holds ${held}x`, {
+      tradeId, reason: req.reason, held,
+    });
+    return 'skipped';
+  }
+
+  if (held < remaining) console.warn(`${tag} — IB holds ${held}, DB expects ${remaining}; selling at most ${held}`);
+  const qty = planSellQty(req.contracts ?? remaining, remaining, held);
+  if (qty <= 0) return 'skipped';
+  const limitPrice = floorToTick(req.limitPrice);
+
+  const orderId = getNextOrderId();
+  if (!(orderId > 0)) return 'busy';
+  const timeoutMs = req.timeoutMs ?? CLOSE_ORDER_TIMEOUT_MS;
+  const now = Date.now();
+  const pending: PendingClose = {
+    order_id: orderId, qty, reason: req.reason, partial: !!req.partial && qty < remaining, limit: limitPrice,
+    placed_at: new Date(now).toISOString(), expires_at: new Date(now + timeoutMs + 15_000).toISOString(),
+  };
+  const priorIds = Array.isArray(meta.close_order_ids) ? meta.close_order_ids : [];
+  const claimedMeta = { ...meta, pending_close: pending, close_order_ids: [...priorIds, orderId] };
+
+  const sb = getSupabase();
+  let claim = sb.from('paper_trades')
+    .update({ ib_close_order_id: String(orderId), metadata: claimedMeta })
+    .eq('id', row.id)
+    .in('status', OPEN_STATUSES);
+  claim = row.ib_close_order_id == null
+    ? claim.is('ib_close_order_id', null)
+    : claim.eq('ib_close_order_id', row.ib_close_order_id);
+  const { data: claimed, error: claimErr } = await claim.select('id');
+  if (claimErr || !claimed?.length) {
+    console.warn(`${tag} — close claim lost [${req.reason}] (${claimErr?.message ?? 'row changed underneath'}) — another close owns it`);
+    return 'busy';
+  }
+  const claimedRow: ScalpRow = { ...row, ib_close_order_id: String(orderId), metadata: claimedMeta };
+
+  const account = getDefaultAccount() ?? undefined;
+  console.log(`${tag} — SELL ${qty}x ${label} @ $${limitPrice.toFixed(2)} [${req.reason}] IB #${orderId} (IB holds ${held}, row ${remaining})`);
+  _inFlightCloseOrders.add(orderId);
+  let result: OptionsOrderResult;
+  try {
+    result = await placeOptionsOrder({
+      symbol: row.ticker, right, strike: row.option_strike, expiry,
+      contracts: qty, limitPrice, action: 'SELL', tif: 'DAY',
+      preAllocatedOrderId: orderId, timeoutMs,
+      ...(conId ? { conId } : { tradingClass: optionTradingClassFor(row.ticker) }),
+      ...(account ? { account } : {}),
+    });
+  } catch (err) {
+    _inFlightCloseOrders.delete(orderId);
+    const msg = err instanceof Error ? err.message : String(err);
+    // A DAY order IB cancels after a partial fill also lands here.
+    const fills = await readSettledFills(orderId);
+    if (fills && fills.filledQty > 0) return applyScalpCloseFill(claimedRow, pending, fills.filledQty, fills.avgFillPrice);
+    await sb.from('paper_trades').update({ metadata: withoutPending(claimedMeta) }).eq('id', row.id).in('status', OPEN_STATUSES);
+    console.error(`${tag} — close order FAILED [${req.reason}] — leaving open, will retry: ${msg}`);
+    scalpAlert(row.ticker, 'error', `Close order failed [${req.reason}] — position left OPEN in IB: ${msg}`, {
+      reason: req.reason, limitPrice, qty, orderId,
+    });
+    return 'failed';
+  }
+  _inFlightCloseOrders.delete(orderId);
+
+  if (result.timedOut) {
+    _timedOutCloseOrders.add(orderId);
+    console.warn(
+      `${tag} — close IB #${orderId} [${req.reason}] not filled in ${timeoutMs / 1000}s`
+      + `${result.filledQty > 0 ? ` (${result.filledQty}/${qty} so far)` : ''} — status unchanged; cancelled and booked before any re-attempt`,
+    );
+    return 'pending';
+  }
+  return applyScalpCloseFill(claimedRow, pending, result.filledQty > 0 ? result.filledQty : qty, result.avgFillPrice);
+}
+
+/**
+ * Resolve a close order left by an earlier attempt: cancel it, wait for IB to stop
+ * working it, then book whatever filled. Returns the fresh row, or 'busy' while the
+ * order may still be live (never re-price on top of a working order).
+ */
+async function settlePendingClose(row: ScalpRow): Promise<ScalpRow | 'busy' | 'closed'> {
+  const pending = (row.metadata ?? {}).pending_close as PendingClose | undefined;
+  if (!pending?.order_id) return row;
+  const id = pending.order_id;
+  const tag = `[Options Scalp] ${row.ticker}`;
+  if (_inFlightCloseOrders.has(id)) return 'busy';
+  if (!_timedOutCloseOrders.has(id) && Date.now() < Date.parse(pending.expires_at)) return 'busy';
+
+  if (!(await cancelAndConfirm(id, tag))) {
+    console.warn(`${tag} — close IB #${id} still working after cancel; not re-pricing yet`);
+    return 'busy';
+  }
+  const fills = await readSettledFills(id);
+  if (!fills) return 'busy';
+  _timedOutCloseOrders.delete(id);
+
+  if (fills.filledQty > 0) {
+    console.log(`${tag} — earlier close IB #${id} filled ${fills.filledQty}/${pending.qty} @ $${fills.avgFillPrice.toFixed(2)} — booking it`);
+    if (await applyScalpCloseFill(row, pending, fills.filledQty, fills.avgFillPrice) === 'closed') return 'closed';
+  } else {
+    await getSupabase().from('paper_trades')
+      .update({ metadata: withoutPending(row.metadata ?? {}) })
+      .eq('id', row.id)
+      .in('status', OPEN_STATUSES);
+  }
+  const fresh = await loadScalpRow(row.id);
+  return fresh && OPEN_STATUSES.includes(fresh.status) ? fresh : 'closed';
+}
+
+async function applyScalpCloseFill(row: ScalpRow, pending: PendingClose, filledQty: number, avgPx: number): Promise<CloseOutcome> {
+  const sb = getSupabase();
+  const meta = withoutPending(row.metadata ?? {});
+  const premiumPaid = row.option_premium ?? 0;
+  const before = scalpContractsRemaining(row);
+  const prevRealized = typeof meta.partial_realized_pnl === 'number' ? meta.partial_realized_pnl : 0;
+  const { sold, remaining, realized } = applyCloseFill({ remaining: before, realized: prevRealized, premiumPaid }, filledQty, avgPx);
+  const right = scalpRight(row.signal);
+  const label = `${right === 'C' ? 'CALL' : 'PUT'} $${row.option_strike}`;
+  const nowIso = new Date().toISOString();
+
+  if (remaining <= 0) {
+    const pnl = round2(realized);
+    const { data: done } = await sb.from('paper_trades').update({
+      status:       'CLOSED',
+      close_reason: pending.reason,
+      close_price:  avgPx,
+      closed_at:    nowIso,
+      pnl,
+      metadata:     { ...meta, partial_realized_pnl: realized, contracts_remaining: 0 },
+    }).eq('id', row.id).in('status', OPEN_STATUSES).select('id');
+    if (!done?.length) {
+      // The ib_fills trigger closed it first with IB's realized P&L — keep that, restore our reason.
+      await sb.from('paper_trades').update({ close_reason: pending.reason }).eq('id', row.id).eq('close_reason', 'ib_close_fill');
+    }
+
+    const pnlStr = pnl >= 0 ? `+$${pnl.toFixed(0)}` : `-$${Math.abs(pnl).toFixed(0)}`;
+    console.log(`[Options Scalp] ${row.ticker} closed [${pending.reason}] ${sold}x @ $${avgPx.toFixed(2)} | total P&L ${pnlStr}`);
+    createAutoTradeEvent({
+      ticker:     row.ticker,
+      event_type: pnl >= 0 ? 'success' : 'warning',
+      action:     'closed',
+      source:     'scanner',
+      mode:       'OPTIONS_SCALP',
+      message:    `${pnl >= 0 ? '✅' : '🛑'} Scalp ${label} closed [${pending.reason}] @ $${avgPx.toFixed(2)} | P&L ${pnlStr}`,
+      metadata:   { reason: pending.reason, totalPnl: pnl, closePremium: avgPx, premiumPaid, contractsSold: sold, orderId: pending.order_id },
+    }).catch(() => {});
+    return 'closed';
+  }
+
+  const contractPnl = realized - prevRealized;
+  await sb.from('paper_trades').update({
+    status: 'PARTIAL',
+    pnl:    round2(realized), // realized portion only; unrealized updated each cycle
+    metadata: {
+      ...meta,
+      partial_realized_pnl: realized,
+      contracts_remaining:  remaining,
+      ...(pending.partial
+        ? { break_even_premium: premiumPaid, partial_close_reason: pending.reason, partial_closed_at: nowIso }
+        : { close_intent: pending.reason }),
+    },
+  }).eq('id', row.id).in('status', OPEN_STATUSES);
+
+  const pnlStr = contractPnl >= 0 ? `+$${contractPnl.toFixed(0)}` : `-$${Math.abs(contractPnl).toFixed(0)}`;
+  const tail = pending.partial ? 'runner to break-even' : `${remaining} still open — will finish the ${pending.reason} close`;
+  console.log(`[Options Scalp] ${row.ticker} partial close [${pending.reason}] ${sold}x @ $${avgPx.toFixed(2)} | realized ${pnlStr} | ${tail}`);
+  createAutoTradeEvent({
+    ticker:     row.ticker,
+    event_type: 'success',
+    action:     'closed',
+    source:     'scanner',
+    mode:       'OPTIONS_SCALP',
+    message:    `📊 Scalp ${label} partial [${pending.reason}] ${sold}x @ $${avgPx.toFixed(2)} | ${pnlStr} locked | ${tail}`,
+    metadata:   { reason: pending.reason, contractPnl, closePremium: avgPx, premiumPaid, contractsSold: sold, newRemaining: remaining, orderId: pending.order_id },
+  }).catch(() => {});
+  return 'partial';
+}
+
+/** Book a contract IB no longer holds after expiry: worthless, or exercised into stock. */
+async function writeOffScalp(row: ScalpRow, reason: 'expired_worthless' | 'auto_exercised', remaining: number): Promise<void> {
+  const meta = withoutPending(row.metadata ?? {});
+  const premiumPaid = row.option_premium ?? 0;
+  const prevRealized = typeof meta.partial_realized_pnl === 'number' ? meta.partial_realized_pnl : 0;
+  const right = scalpRight(row.signal);
+  const label = `${right === 'C' ? 'CALL' : 'PUT'} $${row.option_strike}`;
+
+  // auto_exercised: the contract expired on a prior day and OCC exercised it into stock.
+  // A PUT becomes a SHORT that reconcileIBShorts covers; a CALL becomes a LONG that
+  // reconcileIBLongs does NOT auto-close. pnl stays null until the stock leg is reconciled.
+  const pnl = reason === 'auto_exercised' ? null : round2(prevRealized - premiumPaid * 100 * remaining);
+
+  await getSupabase().from('paper_trades').update({
+    status:       'CLOSED',
+    close_reason: reason,
+    close_price:  0,
+    closed_at:    new Date().toISOString(),
+    pnl,
+    metadata:     { ...meta, contracts_remaining: 0 },
+  }).eq('id', row.id).in('status', OPEN_STATUSES);
+
+  const pnlStr = pnl == null
+    ? 'pending stock reconciliation'
+    : pnl >= 0 ? `+$${pnl.toFixed(0)}` : `-$${Math.abs(pnl).toFixed(0)}`;
+  console.log(`[Options Scalp] ${row.ticker} closed [${reason}] — IB holds none | total P&L ${pnlStr}`);
+  const exercisedLeg = right === 'C' ? 'LONG shares (reconcileIBLongs will NOT auto-close — manual review)' : 'SHORT shares (reconcileIBShorts will cover)';
+  createAutoTradeEvent({
+    ticker:     row.ticker,
+    event_type: pnl == null ? 'warning' : pnl >= 0 ? 'success' : 'warning',
+    action:     'closed',
+    source:     'scanner',
+    mode:       'OPTIONS_SCALP',
+    message:    pnl == null
+      ? `⚠️ Scalp ${label} was auto-exercised ITM (missed intraday close) → ${exercisedLeg}; P&L pending stock reconciliation`
+      : `🛑 Scalp ${label} closed [${reason}] @ $0.00 | P&L ${pnlStr}`,
+    metadata:   { reason, totalPnl: pnl, closePremium: 0, premiumPaid, contractsRemaining: remaining },
+  }).catch(() => {});
+}
+
+/** Past-expiry row: the contract no longer trades — book it once IB shows it gone. */
+async function closeExpiredScalp(row: ScalpRow): Promise<CloseOutcome> {
+  const right = scalpRight(row.signal);
+  const q = await fetchQuote(row.ticker);
+  const px = q?.price ?? null;
+  const isItm = px != null && (right === 'C' ? px > row.option_strike : px < row.option_strike);
+  const reason = isItm ? 'auto_exercised' : 'expired_worthless';
+  console.log(`[Options Scalp] ${row.ticker} — option_expiry ${row.option_expiry} is past (stock ${px != null ? `$${px.toFixed(2)}` : 'n/a'}) → ${reason} if IB no longer holds it`);
+  return closeScalpPosition(row.id, { limitPrice: 0.01, reason, writeOffIfFlat: true, writeOffReason: reason });
 }
 
 // ── Position Management ───────────────────────────────────
@@ -974,21 +1493,26 @@ async function closeItmScalpAtExpiry(
 /**
  * Called every 15 min during market hours.
  * Implements Kay Capitals partial-exit framework:
- *   1. At +50% (PARTIAL_TARGET): sell 1 contract, move stop on runner to break-even
+ *   1. At +50% (PARTIAL_TARGET): sell half (2+ contracts only), move stop on runner to break-even
  *   2. At +100% (PROFIT_TARGET): close all remaining contracts
  *   3. Break-even stop: if already partially exited and premium drops to entry → close runner
  *   4. Stop loss at -50%: only applies before any partial exit
+ * Thresholds use the raw bid/ask mid and need a real two-sided quote; sells are priced at the bid.
  */
 export async function manageScalpPositions(): Promise<void> {
-  const sb = getSupabase();
+  const cutoff = getMarketCloseMinutesET() - MANAGE_CUTOFF_BEFORE_CLOSE_MIN;
+  if (getEtMinutes() >= cutoff) {
+    console.log(`[Options Scalp] Past ${fmtEtMinutes(cutoff)} — EOD close owns open scalps, skipping management`);
+    return;
+  }
 
   // No opened_at filter — include stale scalps from prior days so they get
-  // management until the 3:45 PM EOD close sweeps them.
-  const { data: positions, error: posErr } = await sb
+  // management until the EOD close sweeps them.
+  const { data: positions, error: posErr } = await getSupabase()
     .from('paper_trades')
-    .select('id, ticker, signal, option_strike, option_expiry, option_premium, option_contracts, ib_order_id, metadata, status, filled_at')
+    .select(SCALP_ROW_COLUMNS)
     .eq('mode', 'OPTIONS_SCALP')
-    .in('status', ['FILLED', 'PARTIAL']);
+    .in('status', OPEN_STATUSES);
 
   if (posErr) {
     console.error(`[Options Scalp] Management query failed — open scalps NOT managed: ${posErr.message}`);
@@ -996,437 +1520,272 @@ export async function manageScalpPositions(): Promise<void> {
   }
   if (!positions?.length) return;
 
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-
-  for (const pos of (positions as Array<{
-    id: string; ticker: string; signal: string; status: string;
-    option_strike: number; option_expiry: string;
-    option_premium: number; option_contracts: number | null;
-    ib_order_id: number | null; metadata: Record<string, unknown> | null;
-    filled_at: string | null;
-  }>)) {
-    // Skip options that have already passed their expiry date — the contract no longer
-    // exists in IB so Greeks calls will always fail. closeAllScalpPositionsEod handles
-    // these on expiry day; they should not reappear in management on subsequent days.
-    const expiryDate = parseExpiryDate(pos.option_expiry ?? '');
-    if (expiryDate && expiryDate < today) {
-      console.log(`[Options Scalp] ${pos.ticker} — option_expiry ${pos.option_expiry} is in the past, closing as expired_worthless (missed by EOD close)`);
-      const right2 = pos.signal === 'BUY' ? 'C' : 'P';
-      const meta2 = ((pos.metadata ?? {}) as Record<string, unknown>);
-      const isPartial2 = pos.status === 'PARTIAL';
-      const remaining2 = isPartial2 ? ((meta2.contracts_remaining as number | undefined) ?? 1) : (pos.option_contracts ?? MAX_CONTRACTS);
-      // Fetch stock price to determine if expired ITM (auto-exercised) or OTM (worthless)
-      const q2 = await fetchQuote(pos.ticker);
-      const stockPx2 = q2?.price ?? null;
-      const isItm2 = stockPx2 != null && (right2 === 'C' ? stockPx2 > pos.option_strike : stockPx2 < pos.option_strike);
-      if (isItm2 && stockPx2 != null) {
-        await closeItmScalpAtExpiry(pos.id, pos.ticker, right2, pos.option_strike, pos.option_expiry,
-          stockPx2, pos.option_premium, remaining2, meta2);
-      } else {
-        await closeScalpPosition(pos.id, pos.ticker, right2, pos.option_strike, pos.option_expiry,
-          0, pos.option_premium, 'expired_worthless',
-          { contractsToSell: remaining2, existingMeta: meta2 });
-      }
-      continue;
-    }
-
-    const premiumPaid = pos.option_premium ?? 0;
-    if (premiumPaid <= 0) continue;
-
-    const right = pos.signal === 'BUY' ? 'C' : 'P';
-    const meta = (pos.metadata ?? {}) as Record<string, unknown>;
-    const isPartiallyExited = pos.status === 'PARTIAL';
-    const contractsRemaining = isPartiallyExited
-      ? ((meta.contracts_remaining as number | undefined) ?? 1)
-      : (pos.option_contracts ?? MAX_CONTRACTS);
-    // After first partial, runner stop moves to entry premium (break-even)
-    const breakEvenPremium = (meta.break_even_premium as number | undefined) ?? premiumPaid;
-
-    // Get current stock price for Greek lookup
-    const q = await fetchQuote(pos.ticker);
-    if (!q?.price) {
-      console.log(`[Options Scalp] ${pos.ticker} — quote unavailable, skipping management cycle`);
-      continue;
-    }
-
-    const greeks = await getOptionGreeksForContract(
-      pos.ticker, pos.option_strike, pos.option_expiry, right, q.price,
-    );
-    if (!greeks) {
-      // On expiry day, IB stops providing Greeks for near-worthless OTM contracts.
-      // Close them now using stock price instead of waiting for the 3:45 PM EOD sweep.
-      const expiryDate = parseExpiryDate(pos.option_expiry ?? '');
-      const todayMidnight = new Date();
-      todayMidnight.setHours(0, 0, 0, 0);
-      if (expiryDate && expiryDate <= todayMidnight) {
-        const isItm = right === 'C' ? q.price > pos.option_strike : q.price < pos.option_strike;
-        console.log(`[Options Scalp] ${pos.ticker} — Greeks null on expiry day (${pos.option_expiry}), stock $${q.price.toFixed(2)} vs strike $${pos.option_strike} → ${isItm ? 'ITM (sell at intrinsic)' : 'OTM expired_worthless'}`);
-        if (isItm) {
-          await closeItmScalpAtExpiry(pos.id, pos.ticker, right, pos.option_strike, pos.option_expiry,
-            q.price, pos.option_premium, contractsRemaining, meta);
-        } else {
-          await closeScalpPosition(pos.id, pos.ticker, right, pos.option_strike, pos.option_expiry,
-            0, pos.option_premium, 'expired_worthless',
-            { contractsToSell: contractsRemaining, existingMeta: meta });
-        }
-        continue;
-      }
-      console.log(`[Options Scalp] ${pos.ticker} — Greeks unavailable (IB disconnected?), skipping cycle`);
-      continue;
-    }
-
-    const currentPremium = greeks.mid;
-
-    // Guard: if IB returned a quote with no real bid/ask (timeout path can give mid ≈ 0.01),
-    // skip this cycle rather than triggering a false stop-loss.
-    if (currentPremium <= 0.05) {
-      console.log(`[Options Scalp] ${pos.ticker} — mid $${currentPremium.toFixed(2)} suspiciously low, skipping cycle`);
-      continue;
-    }
-
-    // Live P&L = already-realized partial P&L + unrealized on remaining contracts
-    const partialRealized = (meta.partial_realized_pnl as number | undefined) ?? 0;
-    const livePnl = partialRealized + (currentPremium - premiumPaid) * 100 * contractsRemaining;
-    await sb.from('paper_trades').update({ pnl: livePnl }).eq('id', pos.id);
-
-    const profitPct = ((currentPremium - premiumPaid) / premiumPaid) * 100;
-
-    // ── Runner trailing stop (stock-price based, PARTIAL positions only) ──
-    // Kay Capitals: "trail your stop based on higher highs and higher lows,
-    // not the option premium."
-    if (isPartiallyExited) {
-      const runnerStop = (meta.runner_stop_price as number | undefined);
-
-      if (runnerStop == null) {
-        // First cycle after partial: initialize runner stop to current stock price
-        // (with a tiny buffer so it doesn't exit immediately on noise)
-        const initialStop = right === 'C'
-          ? q.price * 0.998   // 0.2% below current for calls
-          : q.price * 1.002;  // 0.2% above current for puts
-        await getSupabase().from('paper_trades').update({
-          metadata: { ...meta, runner_stop_price: initialStop },
-        }).eq('id', pos.id);
-        console.log(`[Options Scalp] ${pos.ticker} — runner stop initialized @ $${initialStop.toFixed(2)} (stock $${q.price.toFixed(2)})`);
-
-      } else {
-        // Kay Capitals: 2-min chart for first 30 min (9:30–10:00), 5-min chart 10:00–11:00.
-        // Use whichever interval matches the session window the trade was entered in.
-        const entryHour = pos.filled_at ? new Date(pos.filled_at as string).getUTCHours() - 4 : 10;
-        const barInterval: '2m' | '5m' = entryHour < 10 ? '2m' : '5m';
-
-        const intradayBars = await fetchIntradayBars(pos.ticker, barInterval, '1d');
-        if (intradayBars && intradayBars.length >= 4) {
-          console.log(`[Options Scalp] ${pos.ticker} — checking runner stop on ${barInterval} bars (${intradayBars.length} candles)`);
-          const newStop = trailRunnerStop(intradayBars, runnerStop, right);
-          if (newStop !== null) {
-            await getSupabase().from('paper_trades').update({
-              metadata: { ...meta, runner_stop_price: newStop },
-            }).eq('id', pos.id);
-            console.log(`[Options Scalp] ${pos.ticker} — runner stop trailed: $${runnerStop.toFixed(2)} → $${newStop.toFixed(2)}`);
-            meta.runner_stop_price = newStop; // use updated value for exit check below
-          }
-        }
-
-        // Check if stock price has crossed the runner stop
-        const activeStop = (meta.runner_stop_price as number | undefined) ?? runnerStop;
-        const stopHit = right === 'C'
-          ? q.price <= activeStop
-          : q.price >= activeStop;
-
-        if (stopHit) {
-          console.log(`[Options Scalp] ${pos.ticker} — runner stock stop hit (stock $${q.price.toFixed(2)} ${right === 'C' ? '<=' : '>='} stop $${activeStop.toFixed(2)})`);
-          await closeScalpPosition(pos.id, pos.ticker, right, pos.option_strike, pos.option_expiry,
-            currentPremium, premiumPaid, 'runner_stop',
-            { contractsToSell: contractsRemaining, existingMeta: meta });
-          continue;
-        }
-
-        // Fallback: break-even option premium stop (in case stock stop isn't yet set or is stale)
-        if (currentPremium <= breakEvenPremium) {
-          console.log(`[Options Scalp] ${pos.ticker} — runner break-even stop @ $${currentPremium.toFixed(2)} (entry $${breakEvenPremium.toFixed(2)})`);
-          await closeScalpPosition(pos.id, pos.ticker, right, pos.option_strike, pos.option_expiry,
-            currentPremium, premiumPaid, 'break_even_stop',
-            { contractsToSell: contractsRemaining, existingMeta: meta });
-          continue;
-        }
-      }
-    }
-
-    if (!isPartiallyExited && currentPremium >= premiumPaid * PARTIAL_TARGET_MULT) {
-      // First target (+50%): sell 1 contract, set break-even stop on runner
-      console.log(`[Options Scalp] ${pos.ticker} — partial target hit (+${profitPct.toFixed(0)}%) @ $${currentPremium.toFixed(2)} — selling 1, runner to break-even`);
-      await closeScalpPosition(pos.id, pos.ticker, right, pos.option_strike, pos.option_expiry,
-        currentPremium, premiumPaid, 'partial_profit',
-        { contractsToSell: 1, partial: true, existingMeta: meta });
-
-    } else if (currentPremium >= premiumPaid * PROFIT_TARGET_MULT) {
-      // Full profit target (+100%): close all remaining
-      console.log(`[Options Scalp] ${pos.ticker} — profit target hit (+${profitPct.toFixed(0)}%) @ $${currentPremium.toFixed(2)}`);
-      await closeScalpPosition(pos.id, pos.ticker, right, pos.option_strike, pos.option_expiry,
-        currentPremium, premiumPaid, 'profit_target',
-        { contractsToSell: contractsRemaining, existingMeta: meta });
-
-    } else if (!isPartiallyExited && currentPremium <= premiumPaid * STOP_LOSS_MULT) {
-      // Stop loss (-50%): only before any partial exit
-      console.log(`[Options Scalp] ${pos.ticker} — stop loss hit (${profitPct.toFixed(0)}%) @ $${currentPremium.toFixed(2)}`);
-      await closeScalpPosition(pos.id, pos.ticker, right, pos.option_strike, pos.option_expiry,
-        currentPremium, premiumPaid, 'stop_loss',
-        { contractsToSell: contractsRemaining, existingMeta: meta });
+  const today = ymd(getEtDateKey());
+  for (const pos of positions as ScalpRow[]) {
+    if (_closeLocks.has(pos.id) || _eodInProgress.has(pos.id)) continue;
+    try {
+      await manageOneScalp(pos, today);
+    } catch (err) {
+      console.error(`[Options Scalp] ${pos.ticker} — management error: ${err instanceof Error ? err.message : err}`);
     }
   }
 }
 
+async function manageOneScalp(listed: ScalpRow, today: string): Promise<void> {
+  // Past expiry: the contract no longer trades; book it once IB shows it gone.
+  if (ymd(listed.option_expiry ?? '') < today) {
+    await closeExpiredScalp(listed);
+    return;
+  }
+
+  let pos = listed;
+  if ((pos.metadata ?? {}).pending_close) {
+    const settled = await withCloseLock(pos.id, async () => {
+      const fresh = await loadScalpRow(pos.id);
+      return fresh && OPEN_STATUSES.includes(fresh.status) ? settlePendingClose(fresh) : 'closed' as const;
+    });
+    if (settled === 'busy' || settled === 'closed') return;
+    pos = settled;
+  }
+
+  const premiumPaid = pos.option_premium ?? 0;
+  if (premiumPaid <= 0) return;
+
+  const right = scalpRight(pos.signal);
+  const meta = pos.metadata ?? {};
+  const isPartiallyExited = pos.status === 'PARTIAL';
+  const contractsRemaining = scalpContractsRemaining(pos);
+  // After first partial, runner stop moves to entry premium (break-even)
+  const breakEvenPremium = (meta.break_even_premium as number | undefined) ?? premiumPaid;
+
+  // Get current stock price for Greek lookup
+  const q = await fetchQuote(pos.ticker);
+  if (!q?.price) {
+    console.log(`[Options Scalp] ${pos.ticker} — quote unavailable, skipping management cycle`);
+    return;
+  }
+
+  const greeks = await getOptionGreeksForContract(
+    pos.ticker, pos.option_strike, pos.option_expiry, right, q.price,
+  );
+  if (!greeks) {
+    if (ymd(pos.option_expiry ?? '') === today) {
+      const isItm = right === 'C' ? q.price > pos.option_strike : q.price < pos.option_strike;
+      if (isItm) {
+        // ITM with no quote: sell marketable now rather than risk auto-exercise into stock.
+        const limit = expiryDaySellLimit(right, pos.option_strike, q.price);
+        console.log(`[Options Scalp] ${pos.ticker} — Greeks null on expiry day, ITM (stock $${q.price.toFixed(2)} vs $${pos.option_strike}${right}) → SELL @ $${limit.toFixed(2)} (intrinsic − $0.05)`);
+        await closeScalpPosition(pos.id, { limitPrice: limit, reason: 'eod_close', writeOffIfFlat: true });
+      } else {
+        console.log(`[Options Scalp] ${pos.ticker} — Greeks null on expiry day, OTM — no write-off while IB may still hold it; EOD close sells or books it`);
+      }
+      return;
+    }
+    console.log(`[Options Scalp] ${pos.ticker} — Greeks unavailable (IB disconnected?), skipping cycle`);
+    return;
+  }
+
+  const quote = liveQuote(greeks);
+  if (!quote) {
+    console.log(`[Options Scalp] ${pos.ticker} — no two-sided quote (bid $${greeks.bid.toFixed(2)} ask $${greeks.ask.toFixed(2)}), skipping exit checks`);
+    return;
+  }
+  const currentPremium = quote.mid;
+  const sellAt = quote.bid;
+
+  // A full close that only partly filled: finish it before any runner logic.
+  if (typeof meta.close_intent === 'string') {
+    console.log(`[Options Scalp] ${pos.ticker} — finishing ${meta.close_intent} close on ${contractsRemaining} remaining @ bid $${sellAt.toFixed(2)}`);
+    await closeScalpPosition(pos.id, { limitPrice: sellAt, reason: meta.close_intent });
+    return;
+  }
+
+  // Live P&L = already-realized partial P&L + unrealized on remaining contracts
+  const partialRealized = (meta.partial_realized_pnl as number | undefined) ?? 0;
+  const livePnl = partialRealized + (currentPremium - premiumPaid) * 100 * contractsRemaining;
+  await getSupabase().from('paper_trades').update({ pnl: livePnl }).eq('id', pos.id).in('status', OPEN_STATUSES);
+
+  const profitPct = ((currentPremium - premiumPaid) / premiumPaid) * 100;
+
+  // ── Runner trailing stop (stock-price based, PARTIAL positions only) ──
+  // Kay Capitals: "trail your stop based on higher highs and higher lows,
+  // not the option premium."
+  if (isPartiallyExited) {
+    const runnerStop = (meta.runner_stop_price as number | undefined);
+
+    if (runnerStop == null) {
+      // First cycle after partial: initialize runner stop to current stock price
+      // (with a tiny buffer so it doesn't exit immediately on noise)
+      const initialStop = right === 'C'
+        ? q.price * 0.998   // 0.2% below current for calls
+        : q.price * 1.002;  // 0.2% above current for puts
+      await patchScalpMetadata(pos.id, { runner_stop_price: initialStop });
+      console.log(`[Options Scalp] ${pos.ticker} — runner stop initialized @ $${initialStop.toFixed(2)} (stock $${q.price.toFixed(2)})`);
+
+    } else {
+      // Kay Capitals: 2-min chart for first 30 min (9:30–10:00), 5-min chart 10:00–11:00.
+      // Use whichever interval matches the session window the trade was entered in.
+      const entryHour = pos.filled_at ? Math.floor(getEtMinutes(new Date(pos.filled_at)) / 60) : 10;
+      const barInterval: '2m' | '5m' = entryHour < 10 ? '2m' : '5m';
+
+      const intradayBars = await fetchIntradayBars(pos.ticker, barInterval, '1d');
+      if (intradayBars && intradayBars.length >= 4) {
+        console.log(`[Options Scalp] ${pos.ticker} — checking runner stop on ${barInterval} bars (${intradayBars.length} candles)`);
+        const newStop = trailRunnerStop(intradayBars, runnerStop, right);
+        if (newStop !== null) {
+          await patchScalpMetadata(pos.id, { runner_stop_price: newStop });
+          console.log(`[Options Scalp] ${pos.ticker} — runner stop trailed: $${runnerStop.toFixed(2)} → $${newStop.toFixed(2)}`);
+          meta.runner_stop_price = newStop; // use updated value for exit check below
+        }
+      }
+
+      // Check if stock price has crossed the runner stop
+      const activeStop = (meta.runner_stop_price as number | undefined) ?? runnerStop;
+      const stopHit = right === 'C'
+        ? q.price <= activeStop
+        : q.price >= activeStop;
+
+      if (stopHit) {
+        console.log(`[Options Scalp] ${pos.ticker} — runner stock stop hit (stock $${q.price.toFixed(2)} ${right === 'C' ? '<=' : '>='} stop $${activeStop.toFixed(2)})`);
+        await closeScalpPosition(pos.id, { limitPrice: sellAt, reason: 'runner_stop' });
+        return;
+      }
+
+      // Fallback: break-even option premium stop (in case stock stop isn't yet set or is stale)
+      if (currentPremium <= breakEvenPremium) {
+        console.log(`[Options Scalp] ${pos.ticker} — runner break-even stop @ mid $${currentPremium.toFixed(2)} (entry $${breakEvenPremium.toFixed(2)})`);
+        await closeScalpPosition(pos.id, { limitPrice: sellAt, reason: 'break_even_stop' });
+        return;
+      }
+    }
+  }
+
+  const exit = decideScalpExit({ premiumPaid, mid: currentPremium, isPartial: isPartiallyExited, remaining: contractsRemaining });
+  if (!exit) return;
+  console.log(
+    `[Options Scalp] ${pos.ticker} — ${exit.reason} (${profitPct >= 0 ? '+' : ''}${profitPct.toFixed(0)}%) @ mid $${currentPremium.toFixed(2)}`
+    + ` — selling ${exit.contracts}/${contractsRemaining} @ bid $${sellAt.toFixed(2)}${exit.partial ? ', runner to break-even' : ''}`,
+  );
+  await closeScalpPosition(pos.id, { contracts: exit.contracts, partial: exit.partial, limitPrice: sellAt, reason: exit.reason });
+}
+
 /**
- * EOD close — called at 3:45 PM ET.
+ * EOD close — called at 3:45 PM ET (12:45 PM on early-close days).
  * Force-closes ALL open scalp positions regardless of when they were opened.
  * (The previous filter .gte('opened_at', todayStart) caused scalps from prior
  * days to get permanently stuck as FILLED with no close record.)
  */
 export async function closeAllScalpPositionsEod(): Promise<void> {
-  const sb = getSupabase();
-
-  const { data: positions } = await sb
+  const { data: positions, error } = await getSupabase()
     .from('paper_trades')
-    .select('id, ticker, signal, status, option_strike, option_expiry, option_premium, option_contracts, metadata')
+    .select(SCALP_ROW_COLUMNS)
     .eq('mode', 'OPTIONS_SCALP')
-    .in('status', ['FILLED', 'PARTIAL']);
+    .in('status', OPEN_STATUSES);
 
+  if (error) {
+    console.error(`[Options Scalp] EOD close query failed — open scalps NOT closed: ${error.message}`);
+    return;
+  }
   if (!positions?.length) return;
 
   console.log(`[Options Scalp] EOD close — ${positions.length} open scalp(s)`);
-
-  for (const pos of (positions as Array<{
-    id: string; ticker: string; signal: string; status: string;
-    option_strike: number; option_expiry: string; option_premium: number;
-    option_contracts: number | null; metadata: Record<string, unknown> | null;
-  }>)) {
-    const right = pos.signal === 'BUY' ? 'C' : 'P';
-    const meta = (pos.metadata ?? {}) as Record<string, unknown>;
-    const isPartiallyExited = pos.status === 'PARTIAL';
-    const contractsRemaining = isPartiallyExited
-      ? ((meta.contracts_remaining as number | undefined) ?? 1)
-      : (pos.option_contracts ?? MAX_CONTRACTS);
-
-    // Fetch current stock price via Yahoo Finance.
-    // Retry up to 3 times with a 3-second gap for transient network failures.
-    let stockPrice: number | null = null;
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      const q = await fetchQuote(pos.ticker);
-      if (q?.price) { stockPrice = q.price; break; }
-      if (attempt < 3) {
-        console.log(`[Options Scalp] ${pos.ticker} — Yahoo quote unavailable (attempt ${attempt}/3), retrying in 3s...`);
-        await new Promise(r => setTimeout(r, 3_000));
-      }
-    }
-
-    if (!stockPrice) {
-      console.log(`[Options Scalp] ${pos.ticker} — price unavailable after 3 retries, leaving open for management cycle`);
-      continue;
-    }
-
-    // CRITICAL: getOptionGreeksForContract returns null when IB is disconnected.
-    // null !== $0 (worthless) — if Greeks are unavailable, leave the position open
-    // rather than incorrectly marking it CLOSED at $0. The next cycle will retry.
-    //
-    // Exception: if the option is ON its expiry date, IB drops the contract from
-    // its chain after exercise/expiry — Greeks will always be null. In this case
-    // we use the live stock price to determine ITM vs OTM and close accordingly.
-    const greeks = await getOptionGreeksForContract(pos.ticker, pos.option_strike, pos.option_expiry, right, stockPrice);
-    if (!greeks) {
-      const expiryDate = parseExpiryDate(pos.option_expiry ?? '');
-      const todayEod = new Date();
-      todayEod.setHours(0, 0, 0, 0);
-
-      if (expiryDate && expiryDate <= todayEod) {
-        // Option has reached or passed its expiry — contract no longer exists in IB.
-        // Use stock price to determine whether it expired ITM (auto-exercised) or OTM (worthless).
-        const isItm = right === 'C'
-          ? stockPrice > pos.option_strike
-          : stockPrice < pos.option_strike;
-
-        if (isItm) {
-          // ITM at expiry with null Greeks. Do NOT let it auto-exercise into stock:
-          // sell at intrinsic while the 0DTE contract is still tradeable today. Only if
-          // the contract is already gone (missed on a prior day) does this fall back to
-          // marking auto_exercised. Prevents the TSLL Jul-10 orphaned-long class of bug.
-          await closeItmScalpAtExpiry(
-            pos.id, pos.ticker, right,
-            pos.option_strike, pos.option_expiry,
-            stockPrice, pos.option_premium, contractsRemaining, meta,
-          );
-        } else {
-          // OTM at expiry → expired worthless. Full premium is the loss.
-          console.log(`[Options Scalp] ${pos.ticker} — expired OTM worthless on ${pos.option_expiry} (${right === 'C' ? 'CALL' : 'PUT'} $${pos.option_strike}, stock $${stockPrice.toFixed(2)})`);
-          await closeScalpPosition(
-            pos.id, pos.ticker, right,
-            pos.option_strike, pos.option_expiry,
-            0, pos.option_premium, 'expired_worthless',
-            { contractsToSell: contractsRemaining, existingMeta: meta },
-          );
-        }
-      } else {
-        console.warn(`[Options Scalp] ${pos.ticker} — IB Greeks unavailable (disconnected?), leaving open — DO NOT mark as $0`);
-      }
-      continue;
-    }
-
-    const currentPremium = greeks.mid;
-
-    await closeScalpPosition(
-      pos.id, pos.ticker, right,
-      pos.option_strike, pos.option_expiry,
-      currentPremium, pos.option_premium, 'eod_close',
-      { contractsToSell: contractsRemaining, existingMeta: meta },
-    );
-  }
+  await closeScalpRowsAtEod(positions as ScalpRow[], '[Options Scalp]');
 }
 
-// ── Close Helper ─────────────────────────────────────────
-
-interface CloseOpts {
-  /** How many contracts to sell (default 1). */
-  contractsToSell?: number;
-  /** If true, this is a partial close — update status to PARTIAL, not CLOSED. */
-  partial?: boolean;
-  /** Existing metadata to merge into (preserves partial_realized_pnl etc). */
-  existingMeta?: Record<string, unknown>;
-}
-
-async function closeScalpPosition(
-  tradeId: string,
-  ticker: string,
-  right: 'C' | 'P',
-  strike: number,
-  expiry: string,
-  closePremium: number,
-  premiumPaid: number,
-  reason: string,
-  opts: CloseOpts = {},
-): Promise<void> {
-  const sb = getSupabase();
-  const account = getDefaultAccount() ?? undefined;
-  const contractsToSell = opts.contractsToSell ?? 1;
-  const isPartial = opts.partial ?? false;
-  const existingMeta = opts.existingMeta ?? {};
-
-  // If IB Greeks returned null (disconnected), closePremium will be 0 via `?.mid ?? 0`.
-  // Distinguish: $0 on expiry day = genuinely worthless. $0 any other time = IB unavailable.
-  // Callers that pass closePremium from getOptionGreeksForContract must guard: if greeks === null,
-  // they should skip rather than calling here with 0.
-  if (closePremium <= 0) {
-    const expiryDate = new Date(expiry);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    expiryDate.setHours(0, 0, 0, 0);
-    const daysToExpiry = Math.round((expiryDate.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
-    if (daysToExpiry > 0) {
-      console.log(`[Options Scalp] ${ticker} premium=$0 but ${daysToExpiry}d to expiry (${expiry}) — leaving open, model may be wrong`);
+/**
+ * Hard-close scalp rows before the bell: cancel/replace at the bid (stepping down)
+ * until IB shows the contract flat or 2 min before close (early-close aware), then
+ * raise a CRITICAL event for anything still held. Rows run concurrently; a row
+ * already in another EOD loop (basketball 3:30 → scalp 3:45) is skipped.
+ */
+export async function closeScalpRowsAtEod(rows: ScalpRow[], tag: string): Promise<void> {
+  await Promise.all(rows.map(async row => {
+    if (_eodInProgress.has(row.id)) {
+      console.log(`${tag} ${row.ticker} — EOD close already running for this trade`);
       return;
     }
-    // daysToExpiry = 0: expiring today, $0 is genuine.
-  }
-
-  // Place sell-to-close order in IB when premium > $0.
-  // If the order fails we MUST NOT update DB — IB still holds the position.
-  if (isConnected() && closePremium > 0) {
+    _eodInProgress.add(row.id);
     try {
-      await placeOptionsOrder({
-        symbol:     ticker,
-        right,
-        strike,
-        expiry,
-        contracts:  contractsToSell,
-        limitPrice: closePremium,
-        action:     'SELL',
-        ...(account ? { account } : {}),
-      });
+      await closeOneAtEod(row, tag);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      console.error(`[Options Scalp] Close order FAILED for ${ticker} — leaving open, will retry: ${msg}`);
-      createAutoTradeEvent({
-        ticker, event_type: 'error', action: 'failed', source: 'scanner', mode: 'OPTIONS_SCALP',
-        message: `Close order failed [${reason}] — position left OPEN in IB: ${msg}`,
-        metadata: { reason, closePremium, premiumPaid, contractsToSell },
-      }).catch(() => {});
-      return;
+      console.error(`${tag} ${row.ticker} — EOD close errored: ${msg}`);
+      scalpAlert(row.ticker, 'error', `CRITICAL: scalp EOD close errored (${msg}) — check IB for an open position`, { tradeId: row.id });
+    } finally {
+      _eodInProgress.delete(row.id);
     }
-  } else if (!isConnected() && closePremium > 0) {
-    console.warn(`[Options Scalp] ${ticker} — IB disconnected, cannot close, leaving open`);
+  }));
+}
+
+async function fetchStockPriceWithRetry(ticker: string, tag: string): Promise<number | null> {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const q = await fetchQuote(ticker);
+    if (q?.price) return q.price;
+    if (attempt < 3) {
+      console.log(`${tag} — Yahoo quote unavailable (attempt ${attempt}/3), retrying in 3s...`);
+      await sleep(3_000);
+    }
+  }
+  return null;
+}
+
+async function closeOneAtEod(row: ScalpRow, tag: string): Promise<void> {
+  const t = `${tag} ${row.ticker}`;
+  const right = scalpRight(row.signal);
+  const label = `${right === 'C' ? 'CALL' : 'PUT'} $${row.option_strike}`;
+  const expiry = ymd(row.option_expiry ?? '');
+  const today = ymd(getEtDateKey());
+  if (expiry < today) {
+    await closeExpiredScalp(row);
     return;
   }
-  // closePremium === 0: option worthless on expiry day, no IB sell needed.
 
-  const contractPnl = (closePremium - premiumPaid) * 100 * contractsToSell;
+  const deadline = getMarketCloseMinutesET() - EOD_DEADLINE_BEFORE_CLOSE_MIN;
+  let outcome: CloseOutcome = 'busy';
+  let failures = 0;
+  let step = 0;
+  while (getEtMinutes() < deadline) {
+    const stockPrice = await fetchStockPriceWithRetry(row.ticker, t);
+    const greeks = stockPrice
+      ? await getOptionGreeksForContract(row.ticker, row.option_strike, row.option_expiry, right, stockPrice)
+      : null;
+    const quote = liveQuote(greeks);
+    // Expiry day: a missing quote means a dying contract, not a disconnect — intrinsic is the floor.
+    let base: number | null = null;
+    if (quote) base = quote.bid;
+    else if (stockPrice != null && expiry === today) base = expiryDaySellLimit(right, row.option_strike, stockPrice);
+    else if (greeks && greeks.bid > 0) base = greeks.bid;
+    else if (greeks?.modelPrice && greeks.modelPrice > 0) base = greeks.modelPrice;
 
-  if (isPartial) {
-    // Partial close: update metadata, mark PARTIAL, accumulate realized P&L
-    const prevRealized = (existingMeta.partial_realized_pnl as number | undefined) ?? 0;
-    const prevRemaining = (existingMeta.contracts_remaining as number | undefined) ?? MAX_CONTRACTS;
-    const newRealized = prevRealized + contractPnl;
-    const newRemaining = prevRemaining - contractsToSell;
+    if (base == null) {
+      if (++failures >= 3) break;
+      console.warn(`${t} — no price to close at (stock ${stockPrice ?? 'n/a'}, option quote unavailable), retrying in 10s`);
+      await sleep(10_000);
+      continue;
+    }
 
-    await sb.from('paper_trades').update({
-      status: 'PARTIAL',
-      pnl:    newRealized, // realized portion only; unrealized updated each cycle
-      metadata: {
-        ...existingMeta,
-        partial_realized_pnl:  newRealized,
-        contracts_remaining:   newRemaining,
-        break_even_premium:    premiumPaid, // runner stop = entry price
-        partial_close_reason:  reason,
-        partial_closed_at:     new Date().toISOString(),
-      },
-    }).eq('id', tradeId);
-
-    const pnlStr = contractPnl >= 0 ? `+$${contractPnl.toFixed(0)}` : `-$${Math.abs(contractPnl).toFixed(0)}`;
-    console.log(`[Options Scalp] ${ticker} partial close [${reason}] @ $${closePremium.toFixed(2)} | realized ${pnlStr} | ${newRemaining} contract(s) running to break-even`);
-
-    createAutoTradeEvent({
-      ticker,
-      event_type: 'success',
-      action:     'closed',
-      source:     'scanner',
-      mode:       'OPTIONS_SCALP',
-      message:    `📊 Scalp ${right === 'C' ? 'CALL' : 'PUT'} $${strike} partial [${reason}] @ $${closePremium.toFixed(2)} | ${pnlStr} locked | runner to break-even`,
-      metadata:   { reason, contractPnl, closePremium, premiumPaid, contractsToSell, newRemaining },
-    }).catch(() => {});
-
-  } else {
-    // Full close (or final contract of a partial)
-    const prevRealized = (existingMeta.partial_realized_pnl as number | undefined) ?? 0;
-
-    // auto_exercised: reached ONLY when the contract already expired on a prior day and OCC
-    // has exercised it into stock we can no longer sell as an option. For a PUT this is a
-    // SHORT that reconcileIBShorts covers; for a CALL it is a LONG that reconcileIBLongs does
-    // NOT auto-close (it only flags for manual review). So pnl stays null until the stock leg
-    // is reconciled by hand — do not pretend an automatic cover will book it.
-    const totalPnl = reason === 'auto_exercised' ? null : prevRealized + contractPnl;
-
-    await sb.from('paper_trades').update({
-      status:       'CLOSED',
-      close_reason: reason,
-      close_price:  closePremium,
-      closed_at:    new Date().toISOString(),
-      pnl:          totalPnl,
-    }).eq('id', tradeId);
-
-    const pnlStr = totalPnl == null
-      ? 'pending stock reconciliation'
-      : totalPnl >= 0 ? `+$${totalPnl.toFixed(0)}` : `-$${Math.abs(totalPnl).toFixed(0)}`;
-    console.log(`[Options Scalp] ${ticker} closed [${reason}] @ $${closePremium.toFixed(2)} | total P&L ${pnlStr}`);
-
-    const exercisedLeg = right === 'C' ? 'LONG shares (reconcileIBLongs will NOT auto-close — manual review)' : 'SHORT shares (reconcileIBShorts will cover)';
-    createAutoTradeEvent({
-      ticker,
-      event_type: totalPnl == null ? 'warning' : totalPnl >= 0 ? 'success' : 'warning',
-      action:     'closed',
-      source:     'scanner',
-      mode:       'OPTIONS_SCALP',
-      message:    totalPnl == null
-        ? `⚠️ Scalp ${right === 'C' ? 'CALL' : 'PUT'} $${strike} was auto-exercised ITM (missed intraday close) → ${exercisedLeg}; P&L pending stock reconciliation`
-        : `${totalPnl >= 0 ? '✅' : '🛑'} Scalp ${right === 'C' ? 'CALL' : 'PUT'} $${strike} closed [${reason}] @ $${closePremium.toFixed(2)} | P&L ${pnlStr}`,
-      metadata:   { reason, totalPnl, closePremium, premiumPaid, contractsToSell },
-    }).catch(() => {});
+    outcome = await closeScalpPosition(row.id, {
+      limitPrice: eodSellLimit(base, step),
+      reason: 'eod_close',
+      writeOffIfFlat: expiry === today,
+      timeoutMs: EOD_ORDER_TIMEOUT_MS,
+    });
+    if (outcome === 'closed' || outcome === 'skipped') break;
+    if (outcome === 'failed' && ++failures >= 3) break;
+    if (outcome === 'pending' || outcome === 'partial') step++;
+    if (outcome === 'busy') await sleep(10_000);
   }
+  if (outcome === 'closed') return;
+
+  const fresh = await loadScalpRow(row.id).catch(() => null);
+  if (fresh && !OPEN_STATUSES.includes(fresh.status)) return;
+  const pending = (fresh?.metadata ?? {}).pending_close as PendingClose | undefined;
+  console.error(`${t} — still open after EOD close attempts (last outcome ${outcome})`);
+  scalpAlert(
+    row.ticker, 'error',
+    `CRITICAL: scalp ${label} ${expiry} still open after EOD close (${outcome})`
+    + `${pending ? ` — IB #${pending.order_id} may still be working` : ''}; `
+    + `${expiry === today ? 'ITM contracts auto-exercise at expiry' : 'will be held overnight'} unless closed manually`,
+    { tradeId: row.id, outcome, expiry, strike: row.option_strike, right, pendingOrderId: pending?.order_id ?? null },
+  );
 }

@@ -82,4 +82,9 @@ assert(findOrphanShorts(
 assert(findOrphanShorts([opt('GFS', -1, 'P', 45, '20270115')],
   [row({ ticker: 'GFS', mode: 'OPTIONS_CALL', option_strike: 45, option_expiry: '2027-01-15' })]).length === 1, 'right must match');
 
+// Partially closed scalp: IB holds the remaining contracts, not option_contracts.
+assert(findUntrackedOptions([opt('SPY', 1, 'P', 718, '20261211')],
+  [row({ ticker: 'SPY', mode: 'OPTIONS_SCALP', signal: 'SELL', status: 'PARTIAL', option_strike: 718, option_expiry: '2026-12-11', option_contracts: 2, metadata: { contracts_remaining: 1 } })]).length === 0,
+  'partial scalp uses contracts_remaining');
+
 console.log('option-position-reconciler: all tests passed');
