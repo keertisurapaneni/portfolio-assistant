@@ -104,6 +104,8 @@ BEGIN
       SELECT 1 FROM paper_trades
       WHERE ib_order_id = NEW.order_id::text OR ib_tp_order_id = NEW.order_id::text
          OR ib_sl_order_id = NEW.order_id::text OR ib_close_order_id = NEW.order_id::text
+         -- Scalp partials re-stamp ib_close_order_id; earlier close orders live in metadata.
+         OR metadata->'close_order_ids' @> jsonb_build_array(NEW.order_id)
     ) THEN
       SELECT mode, strategy_source INTO v_inferred_mode, v_inferred_src
       FROM paper_trades

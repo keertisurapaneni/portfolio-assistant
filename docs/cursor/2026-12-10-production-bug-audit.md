@@ -53,20 +53,20 @@ Status key: **Done** = code written and tested locally, not deployed. **In progr
 
 | # | Bug | Evidence | Fix | Status |
 |---|-----|----------|-----|--------|
-| C1 | The manager, the 3:30 basketball close and the 3:45 EOD sweep close the same row concurrently and oversell. | Dec 9: NVDA 133P, 2 held, 3 sold. IB is now short 1. | Per-trade lock plus DB claim, and sells capped at what IB holds. The manager skips runs from 3:25 PM on. | In progress (scheduler part done) |
-| C2 | The close path marks CLOSED or PARTIAL even when the sell timed out, and never stamps `ib_close_order_id`. | SMH and PLTR were marked CLOSED before IB filled them (one fill came 49 min later). | Stamp the order id first, leave the status alone on timeout, and cancel/replace at EOD until IB is flat. | In progress |
-| C3 | Every scalp sell creates a ghost `DAY_TRADE` row, and the ghosts block real day trades through `same_day_reentry`. | 27 ghost rows since Dec 8. SPY and QQQ day trades were blocked today. | Comes from C2 (stamping `ib_close_order_id`). | In progress |
-| C4 | On expiry day, null greeks write off OTM contracts with no sell, while ITM contracts are sold at a stale intrinsic value. | 17 historical write-offs with no sell. | Always send a marketable sell while IB holds the contract. | In progress |
-| C5 | Partial exits assume 2 contracts, so a 1-contract basketball trade becomes a naked short. | Found in code. | Default to `option_contracts`, no partials below 2 contracts, never sell more than IB holds. | In progress |
-| C6 | No handling for early-close days. Dec 24 closes at 1:00 PM. | Found in code. | New `lib/market-calendar.ts`, plus earlier cutoffs and sweeps on those days. | In progress |
-| C7 | The daily cap of 5 doesn't count open trades (the `.neq` filter drops NULL `close_reason`). | 7 entries Dec 8 and 6 on Dec 9. | Fix the filter and exclude ghost rows. | In progress |
-| C8 | A partial or late entry fill leaves an untracked long option (the `.maybeSingle()` lookup errors whenever 2 fill rows exist). | Data shape confirmed. | Sum the execution rows, and insert a row with the actual quantity. | In progress |
-| C9 | "0DTE" scalps silently resolve to next-day contracts (the expiry offset fallback). | TQQQ and SMH on Dec 8. | Scalps require an exact expiry match. | In progress |
-| C10 | AMD scalps can't be closed: there are two option classes and no conId is stored. | Found in code. | Store the conId at entry and close by conId. | In progress |
-| C11 | Exit thresholds use mid − $0.05 or the model price. | IWM: the "−50%" stop fired at −33%. | Raw mid for thresholds, a real bid/ask required, sell limits off the bid. | In progress |
-| C12 | `reconcile-executions.ts` recomputes option P&L with no ×100. | Found in code. | Options math, or skip option rows. | In progress |
-| C13 | The ORB scan never fires in winter (13:30 UTC is hardcoded as 9:30 ET). | The log never shows a valid ORB. | DST-correct ET times. | In progress |
-| C14 | The basketball daily cap counts every 0DTE scalp. | 29 "Daily cap reached" lines today. | Count only basketball rows. | In progress |
+| C1 | The manager, the 3:30 basketball close and the 3:45 EOD sweep close the same row concurrently and oversell. | Dec 9: NVDA 133P, 2 held, 3 sold. IB is now short 1. | Per-trade lock plus DB claim, and sells capped at what IB holds. The manager skips runs from 3:25 PM on. | Done |
+| C2 | The close path marks CLOSED or PARTIAL even when the sell timed out, and never stamps `ib_close_order_id`. | SMH and PLTR were marked CLOSED before IB filled them (one fill came 49 min later). | Stamp the order id first, leave the status alone on timeout, and cancel/replace at EOD until IB is flat. | Done |
+| C3 | Every scalp sell creates a ghost `DAY_TRADE` row, and the ghosts block real day trades through `same_day_reentry`. | 27 ghost rows since Dec 8. SPY and QQQ day trades were blocked today. | Comes from C2 (stamping `ib_close_order_id`). | Done |
+| C4 | On expiry day, null greeks write off OTM contracts with no sell, while ITM contracts are sold at a stale intrinsic value. | 17 historical write-offs with no sell. | Always send a marketable sell while IB holds the contract. | Done |
+| C5 | Partial exits assume 2 contracts, so a 1-contract basketball trade becomes a naked short. | Found in code. | Default to `option_contracts`, no partials below 2 contracts, never sell more than IB holds. | Done |
+| C6 | No handling for early-close days. Dec 24 closes at 1:00 PM. | Found in code. | New `lib/market-calendar.ts`, plus earlier cutoffs and sweeps on those days. | Done |
+| C7 | The daily cap of 5 doesn't count open trades (the `.neq` filter drops NULL `close_reason`). | 7 entries Dec 8 and 6 on Dec 9. | Fix the filter and exclude ghost rows. | Done |
+| C8 | A partial or late entry fill leaves an untracked long option (the `.maybeSingle()` lookup errors whenever 2 fill rows exist). | Data shape confirmed. | Sum the execution rows, and insert a row with the actual quantity. | Done |
+| C9 | "0DTE" scalps silently resolve to next-day contracts (the expiry offset fallback). | TQQQ and SMH on Dec 8. | Scalps require an exact expiry match. | Done |
+| C10 | AMD scalps can't be closed: there are two option classes and no conId is stored. | Found in code. | Store the conId at entry and close by conId. | Done |
+| C11 | Exit thresholds use mid − $0.05 or the model price. | IWM: the "−50%" stop fired at −33%. | Raw mid for thresholds, a real bid/ask required, sell limits off the bid. | Done |
+| C12 | `reconcile-executions.ts` recomputes option P&L with no ×100. | Found in code. | Options math, or skip option rows. | Done |
+| C13 | The ORB scan never fires in winter (13:30 UTC is hardcoded as 9:30 ET). | The log never shows a valid ORB. | DST-correct ET times. | Done |
+| C14 | The basketball daily cap counts every 0DTE scalp. | 29 "Daily cap reached" lines today. | Count only basketball rows. | Done |
 
 ### Spread fixes: known limitations
 - Within 7 DTE, a stale close is cancelled on one cycle and replaced on the next, so for up to 30 minutes at a time no close is working. This is deliberate: the old same-pass cancel and re-place could double-close if the cancel hadn't taken effect. Possible follow-up: confirm the cancel through `orderStatus`, then re-place in the same pass.
@@ -79,6 +79,15 @@ Status key: **Done** = code written and tested locally, not deployed. **In progr
 - Also found: the put loop loaded covered calls too and booked them `expired_worthless` at expiry before the call-away check ran. Fixed (the put loop skips calls).
 - Behavior changes: every pending buy-back is cancelled and re-priced on the first cycle after restart; expiry-day puts are managed until 4:15 PM ET; the UI scan places nothing outside market hours; in bear mode, a ticket halved below 1 contract is skipped (needs a decision).
 - Fails safe for now: any short option on a ticker blocks a new covered call, including a credit-spread leg. It can be narrowed to short calls now that IB positions report put/call.
+
+### Scalp fixes: decisions and notes (user-approved Dec 10)
+- A partial sells half the contracts, rounded down; none under 2 contracts.
+- Sells are priced at the bid; scalp close orders are always DAY, with cancel-and-replace at EOD until IB is flat and a CRITICAL alert if anything is still held.
+- The basketball 3:30 close only touches basketball rows; other 0DTE scalps close in the 3:45 sweep.
+- Early-close days (`market-calendar.ts`: 2026-11-27, 2026-12-24, 2027-11-26): the closes run at 12:30 and 12:45 PM, and entries are cut off earlier.
+- Exact expiry for scalps: a weekly is skipped when its Friday isn't listed (holiday weeks), rather than silently trading a later expiry.
+- The trigger migration also treats `metadata.close_order_ids` as known close orders (scalp partials re-stamp `ib_close_order_id`).
+- Market holidays aren't modelled (only early closes). The stock day-trade EOD jobs (3:45 and 3:55) have no early-close handling yet; that's in the day-trade audit.
 
 ## Deferred / next rounds
 

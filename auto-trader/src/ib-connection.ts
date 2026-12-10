@@ -125,6 +125,15 @@ export interface OptionsOrderParams {
   tif?: 'DAY' | 'GTC';
   /** Lets the caller stamp paper_trades.ib_close_order_id before the fill can arrive. */
   preAllocatedOrderId?: number;
+  /** Override the fill-wait timeout (default OPT_ORDER_TIMEOUT_MS). */
+  timeoutMs?: number;
+}
+
+export interface ResolveOptionOpts {
+  /** Only try the requested expiry — no ±day settlement-offset retries. */
+  exactExpiry?: boolean;
+  /** Prefer this trading class when IB returns several (e.g. AMD vs adjusted 2AMD). */
+  preferTradingClass?: string;
 }
 
 export interface OptionsOrderResult {
@@ -1161,36 +1170,31 @@ export class IBConnection {
         ...(account ? { account } : {}),
       };
 
+      const timeoutMs = params.timeoutMs ?? OPT_ORDER_TIMEOUT_MS;
       const timer = setTimeout(async () => {
         this._pendingOrderCallbacks.delete(orderId);
         // Before declaring a timeout failure, check ib_fills — the order may have
         // filled in IB but the execDetails callback arrived after our deadline.
         try {
-          const { getSupabase } = await import('./lib/supabase.js');
-          const sb = getSupabase();
           // Give IB a few extra seconds to write the fill, then check
           await new Promise(r => setTimeout(r, 5_000));
-          const { data: fillRow } = await sb
-            .from('ib_fills')
-            .select('fill_price, quantity, filled_at')
-            .eq('order_id', orderId)
-            .not('fill_price', 'is', null)
-            .maybeSingle();
-          if (fillRow) {
-            console.log(`${this.tag} Options order ${orderId} (${symbol}) timed out locally but fill found in ib_fills — resolving`);
-            resolve({ orderId, avgFillPrice: (fillRow as { fill_price: number; quantity: number; filled_at: string }).fill_price, filledQty: (fillRow as { fill_price: number; quantity: number; filled_at: string }).quantity });
+          const fills = await getOrderExecFills(orderId);
+          if (fills && fills.filledQty > 0) {
+            const partial = fills.filledQty < contracts;
+            console.log(`${this.tag} Options order ${orderId} (${symbol}) timed out locally but ${fills.filledQty}/${contracts} filled in ib_fills — resolving${partial ? ' as partial (remainder still working)' : ''}`);
+            resolve({ orderId, avgFillPrice: fills.avgFillPrice, filledQty: fills.filledQty, ...(partial ? { timedOut: true } : {}) });
             return;
           }
         } catch {
           // fall through to reject
         }
-        const msg = `IB options order ${orderId} (${symbol} $${strike}${right}) timed out after ${OPT_ORDER_TIMEOUT_MS / 1000}s — no fill/reject received`;
+        const msg = `IB options order ${orderId} (${symbol} $${strike}${right}) timed out after ${timeoutMs / 1000}s — no fill/reject received`;
         console.error(`${this.tag} ${msg}`);
         // Resolve with a sentinel so the caller can save orderId as SUBMITTED
         // rather than leaving the trade fully orphaned. The fill will arrive
         // via execDetails when the order eventually fills (e.g. next market open).
         resolve({ orderId, avgFillPrice: 0, filledQty: 0, timedOut: true });
-      }, OPT_ORDER_TIMEOUT_MS);
+      }, timeoutMs);
 
       this._pendingOrderCallbacks.set(orderId, { resolve, reject, timer, symbol });
       this._orderIdToSymbol.set(orderId, symbol);
@@ -1212,8 +1216,10 @@ export class IBConnection {
   async resolveOptionConId(
     symbol: string, right: 'P' | 'C', strike: number, expiry: string,
     onIbError?: (error: string) => void,
+    opts: ResolveOptionOpts = {},
   ): Promise<{ conId: number; resolvedExpiry: string; resolvedStrike: number } | null> {
     if (!this.ib || !this._connected) return null;
+    const preferClass = opts.preferTradingClass?.toUpperCase();
 
     // Helper that fires one reqContractDetails request and waits up to 8s.
     // We deliberately omit `tradingClass` — setting it causes exact-match failures
@@ -1229,34 +1235,46 @@ export class IBConnection {
           const emitter = this.ib! as unknown as NodeJS.EventEmitter;
           let resolved = false;
 
+          // Multi-class symbols (AMD + adjusted 2AMD) return one detail per class; with
+          // preferClass we wait for the standard class and fall back to the first seen.
+          let fallback: { conId: number; resolvedStrike: number } | null = null;
+
           const finish = (result: { conId: number; resolvedStrike: number } | null) => {
             if (resolved) return;
             resolved = true;
             clearTimeout(timeout);
             this.unregisterReqErrorCallback(reqId);
+            emitter.removeListener(EventName.contractDetails, onDetails);
+            emitter.removeListener(EventName.contractDetailsEnd, onEnd);
             resolve(result);
           };
 
-          const timeout = setTimeout(() => finish(null), 8_000);
+          const timeout = setTimeout(() => finish(fallback), 8_000);
 
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const onDetails = (_rId: number, details: any) => {
             // Filter to our reqId to avoid cross-wiring concurrent requests
             if (_rId !== reqId) return;
-            emitter.removeListener(EventName.contractDetails, onDetails);
             const conId = details?.contract?.conId;
             const resolvedStrike = Number(details?.contract?.strike);
             if (conId == null || !Number.isFinite(resolvedStrike)) {
-              finish(null);
+              if (!preferClass) finish(null);
+              return;
+            }
+            if (preferClass && String(details?.contract?.tradingClass ?? '').toUpperCase() !== preferClass) {
+              fallback ??= { conId, resolvedStrike };
               return;
             }
             finish({ conId, resolvedStrike });
           };
+          const onEnd = (_rId: number) => {
+            if (_rId === reqId) finish(fallback);
+          };
           emitter.on(EventName.contractDetails, onDetails);
+          if (preferClass) emitter.on(EventName.contractDetailsEnd, onEnd);
 
           this.registerReqErrorCallback(reqId, (code, msg) => {
             onIbError?.(`IB error ${code}: ${msg}`);
-            emitter.removeListener(EventName.contractDetails, onDetails);
             finish(null);
           });
 
@@ -1285,7 +1303,7 @@ export class IBConnection {
       parseInt(expiry.slice(4, 6)) - 1,
       parseInt(expiry.slice(6, 8)),
     );
-    for (const offsetDays of [0, 1, -1, 2]) {
+    for (const offsetDays of opts.exactExpiry ? [0] : [0, 1, -1, 2]) {
       const d = new Date(base);
       d.setDate(d.getDate() + offsetDays);
       const candidate = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
@@ -1683,9 +1701,49 @@ export async function resolveOptionConId(
   strike: number,
   expiry: string,
   onIbError?: (error: string) => void,
+  opts?: ResolveOptionOpts,
 ): Promise<{ conId: number; resolvedExpiry: string } | null> {
   if (!paperConn) return null;
-  return paperConn.resolveOptionConId(symbol, right, strike, expiry.replace(/-/g, ''), onIbError);
+  return paperConn.resolveOptionConId(symbol, right, strike, expiry.replace(/-/g, ''), onIbError, opts);
+}
+
+export interface ExecFillRow {
+  exec_id: string | null;
+  ticker: string | null;
+  quantity: number | null;
+  fill_price: number | null;
+}
+
+/**
+ * Filled quantity + VWAP of one order from its ib_fills rows. Each fill writes an
+ * orderStatus row (empty ticker, no exec_id, cumulative qty) and an execDetails row per
+ * execution — only the latter are summed, once per exec_id.
+ */
+export function summarizeExecFills(rows: ExecFillRow[]): { filledQty: number; avgFillPrice: number } {
+  const seen = new Set<string>();
+  let qty = 0;
+  let notional = 0;
+  for (const r of rows) {
+    if (!r.exec_id || !r.ticker || seen.has(r.exec_id)) continue;
+    const q = Number(r.quantity ?? 0);
+    const px = Number(r.fill_price ?? 0);
+    if (!(q > 0) || !(px > 0)) continue;
+    seen.add(r.exec_id);
+    qty += q;
+    notional += q * px;
+  }
+  return { filledQty: qty, avgFillPrice: qty > 0 ? notional / qty : 0 };
+}
+
+/** Executions recorded in ib_fills for one paper-account order; null if the query fails. */
+export async function getOrderExecFills(orderId: number): Promise<{ filledQty: number; avgFillPrice: number } | null> {
+  const { getSupabase } = await import('./lib/supabase.js');
+  const { data, error } = await getSupabase()
+    .from('ib_fills')
+    .select('exec_id, ticker, quantity, fill_price')
+    .eq('order_id', orderId);
+  if (error) return null;
+  return summarizeExecFills((data ?? []) as ExecFillRow[]);
 }
 
 export async function placeVerticalSpreadOrder(

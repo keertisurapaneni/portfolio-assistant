@@ -95,6 +95,7 @@ import { loadSwingCalibration, labelPendingSwingIdeas } from './lib/swing-idea-l
 import { generateSuggestedFinds, discoverDipStocks } from './lib/discovery.js';
 import { fetchRecentDailyCandles, detectCandlePatterns } from './lib/candle-patterns.js';
 import { runOptionsScan, autoTradeOption, getOptionsAutoTradeConfig } from './lib/options-scanner.js';
+import { isEarlyCloseDay } from './lib/market-calendar.js';
 import { getOptionsChain } from './lib/options-chain.js';
 import { runEarningsScan, closeExpiredEarningsPositions } from './lib/earnings-scanner.js';
 import { runWatchlistScreener } from './lib/watchlist-screener.js';
@@ -656,8 +657,6 @@ export function startScheduler(): void {
   // Management: checks profit target (100%) and stop loss (50%).
   // VWAP retest: scans 24 liquid tickers for VWAP reclaim/breakdown + retest → ATM call/put.
   cron.schedule('*/15 10-15 * * 1-5', async () => {
-    // The 3:30 basketball close and 3:45 EOD sweep own open scalps from here on.
-    if (getETMinutes() >= 15 * 60 + 25) return;
     try {
       const { manageScalpPositions, runVwapRetestScalpScan } = await import('./lib/options-scalp.js');
       await manageScalpPositions();
@@ -666,7 +665,7 @@ export function startScheduler(): void {
       console.error('[Scheduler] Options scalp error:', err instanceof Error ? err.message : err);
     }
   }, { timezone: 'America/New_York' });
-  log('Options scalp management + VWAP retest scan: every 15 min, 10 AM–3:15 PM ET');
+  log('Options scalp management + VWAP retest scan: every 15 min, 10 AM–3 PM ET');
 
   // SPY Basketball scan — every 5 min, 10 AM–3 PM ET.
   // Watches $5 SPY levels (= 50 SPX points) for fresh zone entry → 0DTE ATM call/put.
@@ -684,28 +683,33 @@ export function startScheduler(): void {
   // SPY Basketball 0DTE early close — 3:30 PM ET.
   // 0DTE options must be closed earlier than the 3:45 PM scalp close to avoid
   // exercise/assignment risk and illiquid fills in the last 15 min of the session.
-  cron.schedule('30 15 * * 1-5', async () => {
+  // Early-close days (1 PM ET) run it at 12:30 instead.
+  const runBasketballEodClose = async () => {
     try {
       const { closeBasketballPositionsEod } = await import('./lib/spy-basketball.js');
       await closeBasketballPositionsEod();
     } catch (err) {
       console.error('[Scheduler] Basketball EOD close error:', err instanceof Error ? err.message : err);
     }
-  }, { timezone: 'America/New_York' });
-  log('SPY Basketball 0DTE close: 3:30 PM ET');
+  };
+  cron.schedule('30 15 * * 1-5', async () => { if (!isEarlyCloseDay()) await runBasketballEodClose(); }, { timezone: 'America/New_York' });
+  cron.schedule('30 12 * * 1-5', async () => { if (isEarlyCloseDay()) await runBasketballEodClose(); }, { timezone: 'America/New_York' });
+  log('SPY Basketball 0DTE close: 3:30 PM ET (12:30 PM on early-close days)');
 
   // Options Scalp EOD close — 3:45 PM ET.
   // Force-closes all open scalp positions before the final 15 minutes of illiquid trading.
   // This was previously dead code (function existed but was never called) — now wired in.
-  cron.schedule('45 15 * * 1-5', async () => {
+  const runScalpEodClose = async () => {
     try {
       const { closeAllScalpPositionsEod } = await import('./lib/options-scalp.js');
       await closeAllScalpPositionsEod();
     } catch (err) {
       console.error('[Scheduler] Options scalp EOD close error:', err instanceof Error ? err.message : err);
     }
-  }, { timezone: 'America/New_York' });
-  log('Options scalp EOD close: 3:45 PM ET');
+  };
+  cron.schedule('45 15 * * 1-5', async () => { if (!isEarlyCloseDay()) await runScalpEodClose(); }, { timezone: 'America/New_York' });
+  cron.schedule('45 12 * * 1-5', async () => { if (isEarlyCloseDay()) await runScalpEodClose(); }, { timezone: 'America/New_York' });
+  log('Options scalp EOD close: 3:45 PM ET (12:45 PM on early-close days)');
 
   // LEAP position management — every Monday 11:30 AM ET.
   // Checks profit target (2×), thesis-break exit (−20% stock), and DTE alert (<90 days).
