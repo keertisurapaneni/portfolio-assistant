@@ -87,6 +87,13 @@ const BOUNDS = {
 };
 
 const MIN_SAMPLE = 8; // minimum closed trades before a rule fires
+/**
+ * Option P&L for tuning: IB's realized P&L when present (row pnl can be a stale mark), else pnl.
+ * A row with no pnl counts as 0 — its ib_pnl can duplicate another row's.
+ * Stock rows use pnl: IB's realized P&L is account-level FIFO and nets lots across strategies.
+ */
+const optionTunePnl = (t: { pnl: number | null; ib_pnl: number | null }) => (t.pnl == null ? 0 : (t.ib_pnl ?? t.pnl));
+
 const ANALYSIS_DAYS = 30;
 
 // ── Helpers ───────────────────────────────────────────────
@@ -147,8 +154,9 @@ Deno.serve(async (req) => {
 
     const { data: tradesData, error: tradesError } = await supabase
       .from('paper_trades')
-      .select('id, mode, pnl, ib_pnl, pnl_percent, fill_price, strategy_video_id, notes, status, closed_at')
+      .select('id, mode, pnl, pnl_percent, fill_price, strategy_video_id, notes, status, closed_at')
       .in('status', [...CLOSED_STATUSES])
+      .or('close_reason.is.null,close_reason.neq.ib_fill_auto_created')
       .not('fill_price', 'is', null)
       .not('closed_at', 'is', null)
       .gte('closed_at', since.toISOString())
@@ -160,7 +168,6 @@ Deno.serve(async (req) => {
       id: string;
       mode: string;
       pnl: number | null;
-      ib_pnl: number | null;
       pnl_percent: number | null;
       fill_price: number | null;
       strategy_video_id: string | null;
@@ -177,7 +184,7 @@ Deno.serve(async (req) => {
 
     // ── 3. Compute per-category stats ─────────────────────
     const computeStats = (subset: typeof cleanTrades, category: string): CategoryStats => {
-      const pnls = subset.map(t => t.ib_pnl ?? t.pnl ?? 0);
+      const pnls = subset.map(t => t.pnl ?? 0);
       const wins = pnls.filter(p => p > 0);
       const losses = pnls.filter(p => p < 0);
       const returns = subset.map(t => t.pnl_percent ?? 0);
@@ -222,7 +229,7 @@ Deno.serve(async (req) => {
     const sourceStats: SourceStats[] = Array.from(bySource.entries())
       .filter(([, ts]) => ts.length >= 3)
       .map(([videoId, ts]) => {
-        const pnls = ts.map(t => t.ib_pnl ?? t.pnl ?? 0);
+        const pnls = ts.map(t => t.pnl ?? 0);
         const wins = pnls.filter(p => p > 0);
         const losses = pnls.filter(p => p < 0);
         return {
@@ -248,12 +255,12 @@ Deno.serve(async (req) => {
     if (scannerDayIds.length >= MIN_SAMPLE) {
       const { data: detailData } = await supabase
         .from('paper_trades')
-        .select('id, scanner_confidence, pnl, ib_pnl, notes')
+        .select('id, scanner_confidence, pnl, notes')
         .in('id', scannerDayIds.slice(0, 200));
 
       if (detailData) {
-        for (const row of detailData as Array<{ id: string; scanner_confidence: number | null; pnl: number | null; ib_pnl: number | null; notes: string | null }>) {
-          const rowPnl = row.ib_pnl ?? row.pnl;
+        for (const row of detailData as Array<{ id: string; scanner_confidence: number | null; pnl: number | null; notes: string | null }>) {
+          const rowPnl = row.pnl;
           if (row.scanner_confidence != null && rowPnl != null) {
             confBuckets.push({ conf: row.scanner_confidence, pnl: rowPnl });
           }
@@ -540,7 +547,7 @@ Deno.serve(async (req) => {
 
     // Always add options stats to categoryStats for audit visibility
     if (optsTrades.length > 0) {
-      const optsPnlsAll = optsTrades.map(t => t.ib_pnl ?? t.pnl ?? 0);
+      const optsPnlsAll = optsTrades.map(optionTunePnl);
       const optsWinsAll = optsPnlsAll.filter(p => p > 0);
       const optsLossesAll = optsPnlsAll.filter(p => p < 0);
       const optsReturnsAll = optsTrades.map(t => t.pnl_percent ?? 0);
@@ -557,7 +564,7 @@ Deno.serve(async (req) => {
     }
 
     if (optsTrades.length >= MIN_SAMPLE) {
-      const optsPnls = optsTrades.map(t => t.ib_pnl ?? t.pnl ?? 0);
+      const optsPnls = optsTrades.map(optionTunePnl);
       const optsWins = optsPnls.filter(p => p > 0);
       const optsLosses = optsPnls.filter(p => p < 0);
       const optsWinRate = optsTrades.length > 0 ? optsWins.length / optsTrades.length : 0;
