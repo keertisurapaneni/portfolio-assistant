@@ -212,6 +212,7 @@ export class IBConnection {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private _accounts: string[] = [];
   private _nextOrderId = 0;
+  private _orderIdFloor = 0;
   private connectionListeners: Array<(state: boolean) => void> = [];
 
   private _pnlReqId = 0;
@@ -275,7 +276,40 @@ export class IBConnection {
   getDefaultAccount(): string | null { return this._accounts[0] ?? null; }
   getIBApi(): IBApi | null { return this.ib; }
 
-  getNextOrderId(): number { return this._nextOrderId++; }
+  getNextOrderId(): number {
+    if (this._nextOrderId <= this._orderIdFloor) this._nextOrderId = this._orderIdFloor + 1;
+    return this._nextOrderId++;
+  }
+
+  /**
+   * IB's nextValidId after a reconnect can fall below ids we already used (Dec 8: #301602 was
+   * issued twice), and fills/rows are matched by order id. Floor the counter at the highest
+   * order id recorded in ib_fills / paper_trades.
+   */
+  private async _loadOrderIdFloor(): Promise<void> {
+    try {
+      const { getSupabase } = await import('./lib/supabase.js');
+      const sb = getSupabase();
+      const [{ data: fill }, { data: rows }] = await Promise.all([
+        sb.from('ib_fills').select('order_id').order('order_id', { ascending: false }).limit(1).maybeSingle(),
+        sb.from('paper_trades').select('ib_order_id, ib_close_order_id, ib_tp_order_id, ib_sl_order_id')
+          .order('created_at', { ascending: false }).limit(500),
+      ]);
+      const ids = [Number((fill as { order_id?: number } | null)?.order_id ?? 0)];
+      for (const r of (rows ?? []) as Record<string, string | null>[]) {
+        for (const v of Object.values(r)) if (v && /^\d+$/.test(v)) ids.push(Number(v));
+      }
+      const floor = Math.max(...ids);
+      if (floor > this._orderIdFloor) {
+        this._orderIdFloor = floor;
+        if (this._nextOrderId <= floor) {
+          console.warn(`${this.tag} IB next order id ${this._nextOrderId} is at/below highest recorded id ${floor} — starting from ${floor + 1}`);
+        }
+      }
+    } catch (err) {
+      console.error(`${this.tag} Could not load order id floor: ${err instanceof Error ? err.message : err}`);
+    }
+  }
 
   onConnectionChange(fn: (state: boolean) => void): () => void {
     this.connectionListeners.push(fn);
@@ -554,6 +588,7 @@ export class IBConnection {
       } else {
         console.log(`${this.tag} nextValidId broadcast ${orderId} ignored (current counter already at ${this._nextOrderId})`);
       }
+      void this._loadOrderIdFloor();
       this._subscribeToPnlIfReady();
     });
 

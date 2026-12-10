@@ -147,7 +147,7 @@ Deno.serve(async (req) => {
 
     const { data: tradesData, error: tradesError } = await supabase
       .from('paper_trades')
-      .select('id, mode, pnl, pnl_percent, fill_price, strategy_video_id, notes, status, closed_at')
+      .select('id, mode, pnl, ib_pnl, pnl_percent, fill_price, strategy_video_id, notes, status, closed_at')
       .in('status', [...CLOSED_STATUSES])
       .not('fill_price', 'is', null)
       .not('closed_at', 'is', null)
@@ -160,6 +160,7 @@ Deno.serve(async (req) => {
       id: string;
       mode: string;
       pnl: number | null;
+      ib_pnl: number | null;
       pnl_percent: number | null;
       fill_price: number | null;
       strategy_video_id: string | null;
@@ -176,7 +177,7 @@ Deno.serve(async (req) => {
 
     // ── 3. Compute per-category stats ─────────────────────
     const computeStats = (subset: typeof cleanTrades, category: string): CategoryStats => {
-      const pnls = subset.map(t => t.pnl ?? 0);
+      const pnls = subset.map(t => t.ib_pnl ?? t.pnl ?? 0);
       const wins = pnls.filter(p => p > 0);
       const losses = pnls.filter(p => p < 0);
       const returns = subset.map(t => t.pnl_percent ?? 0);
@@ -221,7 +222,7 @@ Deno.serve(async (req) => {
     const sourceStats: SourceStats[] = Array.from(bySource.entries())
       .filter(([, ts]) => ts.length >= 3)
       .map(([videoId, ts]) => {
-        const pnls = ts.map(t => t.pnl ?? 0);
+        const pnls = ts.map(t => t.ib_pnl ?? t.pnl ?? 0);
         const wins = pnls.filter(p => p > 0);
         const losses = pnls.filter(p => p < 0);
         return {
@@ -247,21 +248,22 @@ Deno.serve(async (req) => {
     if (scannerDayIds.length >= MIN_SAMPLE) {
       const { data: detailData } = await supabase
         .from('paper_trades')
-        .select('id, scanner_confidence, pnl, notes')
+        .select('id, scanner_confidence, pnl, ib_pnl, notes')
         .in('id', scannerDayIds.slice(0, 200));
 
       if (detailData) {
-        for (const row of detailData as Array<{ id: string; scanner_confidence: number | null; pnl: number | null; notes: string | null }>) {
-          if (row.scanner_confidence != null && row.pnl != null) {
-            confBuckets.push({ conf: row.scanner_confidence, pnl: row.pnl });
+        for (const row of detailData as Array<{ id: string; scanner_confidence: number | null; pnl: number | null; ib_pnl: number | null; notes: string | null }>) {
+          const rowPnl = row.ib_pnl ?? row.pnl;
+          if (row.scanner_confidence != null && rowPnl != null) {
+            confBuckets.push({ conf: row.scanner_confidence, pnl: rowPnl });
           }
           // market_condition stored in notes as "market_condition:trend" etc.
-          if (row.notes && row.pnl != null) {
+          if (row.notes && rowPnl != null) {
             const m = row.notes.match(/market_condition:(\w+)/);
             if (m) {
               const cond = m[1];
               if (!condPnls.has(cond)) condPnls.set(cond, []);
-              condPnls.get(cond)!.push(row.pnl);
+              condPnls.get(cond)!.push(rowPnl);
             }
           }
         }

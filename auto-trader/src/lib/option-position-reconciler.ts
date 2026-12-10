@@ -117,6 +117,13 @@ export function findOrphanShorts(positions: PositionData[], rows: OpenOptionRow[
 const orphanKey = (o: UntrackedOption) => `${o.side}|${o.ticker}|${o.right}|${o.strike}|${o.expiry}|${o.contracts}`;
 const firstSeen = new Map<string, number>();
 const alertedLongs = new Set<string>();
+const unfilledBuybacks = new Map<string, number>();
+
+/** Delayed paper quotes can leave the ask stale: each unfilled retry pays up 5% of the ask (≥ $0.05), capped at +25%. */
+export function buybackLimit(ask: number, priorUnfilled: number): number {
+  const step = Math.max(0.05, ask * 0.05);
+  return Math.ceil(Math.min(ask + step * priorUnfilled, ask * 1.25 + 0.05) * 100) / 100;
+}
 
 function etMinutes(now = new Date()): { mins: number; weekday: boolean } {
   const et = new Date(now.toLocaleString('en-US', { timeZone: 'America/New_York' }));
@@ -201,6 +208,8 @@ async function buyBackOrphan(o: OrphanShort, label: string): Promise<void> {
     return;
   }
 
+  const contractKey = `${o.ticker}|${o.right}|${o.strike}|${o.expiry}`;
+  const limitPrice = buybackLimit(quote.ask, unfilledBuybacks.get(contractKey) ?? 0);
   const orderId = getNextOrderId();
   const expiryIso = `${o.expiry.slice(0, 4)}-${o.expiry.slice(4, 6)}-${o.expiry.slice(6, 8)}`;
   const premiumSold = o.avgCost / 100;
@@ -229,16 +238,18 @@ async function buyBackOrphan(o: OrphanShort, label: string): Promise<void> {
   try {
     const result = await placeOptionsOrder({
       symbol: o.ticker, right: o.right, strike: o.strike, expiry: o.expiry,
-      contracts: o.contracts, limitPrice: quote.ask, action: 'BUY', tif: 'DAY',
+      contracts: o.contracts, limitPrice, action: 'BUY', tif: 'DAY',
       preAllocatedOrderId: orderId,
       ...(getDefaultAccount() ? { account: getDefaultAccount()! } : {}),
     });
     if (result.timedOut || !(result.avgFillPrice > 0)) {
       try { cancelOrder(orderId); } catch { /* best-effort */ }
       await sb.from('paper_trades').update({ status: 'CANCELLED', close_reason: 'orphan_buyback_unfilled' }).eq('id', row.id);
-      console.warn(`[OptionRecon] Buy-back of ${label} @ $${quote.ask.toFixed(2)} did not fill — cancelled, will retry`);
+      unfilledBuybacks.set(contractKey, (unfilledBuybacks.get(contractKey) ?? 0) + 1);
+      console.warn(`[OptionRecon] Buy-back of ${label} @ $${limitPrice.toFixed(2)} did not fill — cancelled, will retry higher`);
       return;
     }
+    unfilledBuybacks.delete(contractKey);
     const pnl = Math.round((premiumSold - result.avgFillPrice) * 100 * o.contracts * 100) / 100;
     await sb.from('paper_trades').update({
       status: 'CLOSED', close_reason: ORPHAN_CLOSE_REASON, closed_at: new Date().toISOString(),
