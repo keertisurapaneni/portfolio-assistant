@@ -37,12 +37,121 @@ export type FinalizeResult =
 
 const contractsOf = (pos: SpreadRow): number => Math.max(1, Number(pos.option_contracts ?? pos.quantity ?? 1));
 
-async function fetchFills(orderId: number): Promise<LegFill[]> {
+export async function fetchFills(orderId: number): Promise<LegFill[]> {
   const { data } = await getSupabase()
     .from('ib_fills')
-    .select('side, quantity, fill_price, filled_at')
+    .select('side, quantity, fill_price, filled_at, exec_id')
     .eq('order_id', orderId);
   return (data ?? []) as LegFill[];
+}
+
+// ── In-flight close order guard (process memory) ─────────────────────────────
+
+/** Close orders IB accepted whose ib_close_order_id stamp failed. A second close must never be placed for these. */
+const unstampedCloseOrders = new Map<string, { orderId: number; closeReason: string }>();
+/** Close orders cancelled as stale. Replacement waits until the cancel has had time to land and the order shows no fills. */
+const cancelledCloseOrders = new Map<string, { orderId: number; closeReason: string | null; at: number }>();
+/** Both managers run back-to-back in one scheduler pass; this keeps the second from re-placing in the same pass. */
+const CANCEL_SETTLE_MS = 5 * 60_000;
+
+/**
+ * Stamp a just-placed close order (and its intended reason) on the row. On failure the order is kept in
+ * memory so no second close is placed for the row, and a CRITICAL event is logged.
+ */
+export async function stampCloseOrder(pos: SpreadRow, orderId: number, closeReason: string, tag: string): Promise<boolean> {
+  let errMsg: string | null = null;
+  try {
+    const { error } = await getSupabase()
+      .from('paper_trades')
+      .update({ ib_close_order_id: String(orderId), close_reason: closeReason })
+      .eq('id', pos.id);
+    if (error) errMsg = error.message;
+  } catch (err) {
+    errMsg = err instanceof Error ? err.message : String(err);
+  }
+  if (!errMsg) return true;
+
+  unstampedCloseOrders.set(String(pos.id), { orderId, closeReason });
+  console.error(`${tag} CRITICAL: ${pos.ticker} close order #${orderId} placed but ib_close_order_id stamp failed — ${errMsg}`);
+  await createAutoTradeEvent({
+    ticker: pos.ticker,
+    mode: 'CREDIT_SPREAD',
+    event_type: 'error',
+    action: 'failed',
+    message: `⚠️ CRITICAL: ${pos.spread_type ?? 'Spread'} ${pos.spread_short_strike ?? '?'}/${pos.spread_long_strike ?? '?'} close order #${orderId} (${closeReason}) is live in IB but the row could not be stamped (${errMsg}) — no further close will be placed until it is; check the row`,
+    metadata: { ibCloseOrderId: orderId, closeReason, tradeId: pos.id, error: errMsg, reconcile_type: 'close_stamp_failed' },
+  }).catch(() => {});
+  return false;
+}
+
+export function noteCancelledCloseOrder(tradeId: string | number, orderId: number, closeReason: string | null): void {
+  cancelledCloseOrders.set(String(tradeId), { orderId, closeReason, at: Date.now() });
+}
+
+/**
+ * Run before exit rules on a row. 'wait' = leave the row alone this cycle. 'proceed' = continue; if a
+ * close order was recovered, `pos.ib_close_order_id` is now set and must be handled as in-flight.
+ */
+export async function checkCloseOrderGuard(pos: SpreadRow, tag: string): Promise<'proceed' | 'wait'> {
+  if (pos.ib_close_order_id) return 'proceed';
+  const key = String(pos.id);
+  const sb = getSupabase();
+
+  const unstamped = unstampedCloseOrders.get(key);
+  if (unstamped) {
+    const { error } = await sb
+      .from('paper_trades')
+      .update({ ib_close_order_id: String(unstamped.orderId), close_reason: unstamped.closeReason })
+      .eq('id', pos.id);
+    if (error) {
+      console.error(`${tag} ${pos.ticker}: close order #${unstamped.orderId} is live in IB but still not stamped on the row (${error.message}) — not placing another close`);
+      return 'wait';
+    }
+    unstampedCloseOrders.delete(key);
+    pos.ib_close_order_id = String(unstamped.orderId);
+    pos.close_reason = unstamped.closeReason;
+    console.log(`${tag} ${pos.ticker}: re-stamped close order #${unstamped.orderId}`);
+    return 'proceed';
+  }
+
+  const cancelled = cancelledCloseOrders.get(key);
+  if (!cancelled) return 'proceed';
+  if (Date.now() - cancelled.at < CANCEL_SETTLE_MS) {
+    console.log(`${tag} ${pos.ticker}: close #${cancelled.orderId} cancel sent ${((Date.now() - cancelled.at) / 1000).toFixed(0)}s ago — re-placing next cycle`);
+    return 'wait';
+  }
+  const { data: lateFills, error: fillsErr } = await sb
+    .from('ib_fills')
+    .select('order_id')
+    .eq('order_id', cancelled.orderId)
+    .limit(1);
+  if (fillsErr) return 'wait';
+  if (!lateFills?.length) {
+    cancelledCloseOrders.delete(key);
+    return 'proceed';
+  }
+
+  // The cancel lost the race and the order (partly) filled — track it again instead of closing twice.
+  const { error: restampErr } = await sb
+    .from('paper_trades')
+    .update({ ib_close_order_id: String(cancelled.orderId), close_reason: cancelled.closeReason })
+    .eq('id', pos.id);
+  if (restampErr) {
+    console.error(`${tag} ${pos.ticker}: cancelled close #${cancelled.orderId} has fills but re-stamp failed (${restampErr.message}) — not placing another close`);
+    return 'wait';
+  }
+  cancelledCloseOrders.delete(key);
+  pos.ib_close_order_id = String(cancelled.orderId);
+  pos.close_reason = cancelled.closeReason;
+  await createAutoTradeEvent({
+    ticker: pos.ticker,
+    mode: 'CREDIT_SPREAD',
+    event_type: 'warning',
+    action: 'proceeding',
+    message: `${pos.spread_type ?? 'Spread'} ${pos.spread_short_strike ?? '?'}/${pos.spread_long_strike ?? '?'}: close #${cancelled.orderId} filled despite the stale-cancel — re-attached to the row`,
+    metadata: { reconcile_type: 'cancelled_close_filled', closeOrderId: cancelled.orderId },
+  }).catch(() => {});
+  return 'proceed';
 }
 
 /**

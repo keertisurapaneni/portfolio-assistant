@@ -1,5 +1,5 @@
 /**
- * Option settlement helpers (pure — no I/O except the optional expiry-close fetch).
+ * Option settlement + ET calendar helpers (pure — no I/O except the optional expiry-close fetch).
  *
  * Why this exists (Nov 17 2026): credit-spread rows whose entry filled as a NET DEBIT
  * ("inverted legs", flagged BEAR_PUT_DEBIT_HOLD) were skipped forever by the manager, and
@@ -88,6 +88,86 @@ export function pickExpiryClose(
 export function isExpiryCloseFinal(expiryYmd: string, nowMs: number = Date.now()): boolean {
   const t = Date.parse(`${expiryYmd}T21:30:00Z`);
   return Number.isFinite(t) && nowMs >= t;
+}
+
+// ── US/Eastern calendar ─────────────────────────────────────────────────────
+
+const ET_FORMAT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+  weekday: 'short',
+});
+
+function etParts(now: Date): { ymd: string; minutes: number; weekday: string } {
+  const parts = ET_FORMAT.formatToParts(now);
+  const get = (t: Intl.DateTimeFormatPartTypes) => parts.find(p => p.type === t)?.value ?? '';
+  return {
+    ymd: `${get('year')}-${get('month')}-${get('day')}`,
+    minutes: Number(get('hour')) * 60 + Number(get('minute')),
+    weekday: get('weekday'),
+  };
+}
+
+/** Today's date in US/Eastern as YYYY-MM-DD. */
+export function etYmd(now: Date = new Date()): string {
+  return etParts(now).ymd;
+}
+
+/** Accepts YYYY-MM-DD, YYYYMMDD or an ISO timestamp; returns YYYY-MM-DD or null. */
+export function normalizeYmd(d: string | null | undefined): string | null {
+  if (!d) return null;
+  const s = String(d);
+  const m = /^(\d{4})-?(\d{2})-?(\d{2})/.exec(s);
+  return m ? `${m[1]}-${m[2]}-${m[3]}` : null;
+}
+
+export function addDaysYmd(ymd: string, days: number): string {
+  return new Date(Date.parse(`${ymd}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+/** Calendar days from a to b (both YYYY-MM-DD). */
+export function daysBetweenYmd(a: string, b: string): number {
+  return Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
+}
+
+/**
+ * Days to expiry counted on the ET calendar: 0 all day on expiry day, 1 the day before.
+ * (`new Date('YYYY-MM-DD')` is UTC midnight, which made expiry day read as expired from 7–8 PM ET
+ * the evening before.) Returns 999 when the expiry is missing/unparseable.
+ */
+export function dteEt(expiry: string | null | undefined, now: Date = new Date()): number {
+  const ymd = normalizeYmd(expiry);
+  if (!ymd) return 999;
+  return daysBetweenYmd(etYmd(now), ymd);
+}
+
+/** Minutes after midnight ET once the options on expiry day are settled (16:00 close + 15 min). */
+const EXPIRY_SETTLED_MIN_ET = 16 * 60 + 15;
+
+/** True only after the options have actually expired: a later ET date, or expiry day after 16:15 ET. */
+export function isPastExpiry(expiry: string | null | undefined, now: Date = new Date()): boolean {
+  const ymd = normalizeYmd(expiry);
+  if (!ymd) return false;
+  const et = etParts(now);
+  return et.ymd > ymd || (et.ymd === ymd && et.minutes >= EXPIRY_SETTLED_MIN_ET);
+}
+
+/** Weekday 9:30–16:00 ET (exchange holidays not modelled — IB rejects those orders and we retry). */
+export function isRegularTradingHours(now: Date = new Date()): boolean {
+  const et = etParts(now);
+  if (et.weekday === 'Sat' || et.weekday === 'Sun') return false;
+  return et.minutes >= 9 * 60 + 30 && et.minutes < 16 * 60;
+}
+
+/** Finnhub /calendar/earnings returns [] unless from/to are given. Window = ET today … today + days. */
+export function earningsWindow(days: number, now: Date = new Date()): { from: string; to: string } {
+  const from = etYmd(now);
+  return { from, to: addDaysYmd(from, days) };
 }
 
 /**

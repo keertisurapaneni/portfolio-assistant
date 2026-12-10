@@ -21,6 +21,7 @@ import { getSupabase, createAutoTradeEvent } from './supabase.js';
 import { isConnected, placeOptionsOrder, cancelOrder, getDefaultAccount } from '../ib-connection.js';
 import { getOptionsChain } from './options-chain.js';
 import { finnhubFetch, FINNHUB_KEY } from './finnhub.js';
+import { fetchNextEarnings, etDaysUntil } from './wheel-policy.js';
 
 // ── Constants ────────────────────────────────────────────
 const LEAP_TARGET_DTE         = 365;    // target ~1 year out
@@ -71,16 +72,11 @@ async function getIvRank(ticker: string): Promise<number | null> {
   return (data as { iv_rank?: number | null } | null)?.iv_rank ?? null;
 }
 
-async function getEarningsDays(ticker: string): Promise<number | null> {
-  const data = await finnhubFetch<{ earningsCalendar?: Array<{ date?: string }> }>(
-    `https://finnhub.io/api/v1/calendar/earnings?symbol=${ticker}&token=${FINNHUB_KEY}`,
-  );
-  const entries = data?.earningsCalendar ?? [];
-  const future = entries
-    .map(e => e.date ? Math.ceil((new Date(e.date).getTime() - Date.now()) / 86_400_000) : null)
-    .filter((d): d is number => d !== null && d > 0)
-    .sort((a, b) => a - b);
-  return future[0] ?? null;
+/** Days to the next earnings (0 = today); null = none in the lookahead; undefined = API failure. */
+async function getEarningsDays(ticker: string): Promise<number | null | undefined> {
+  const next = await fetchNextEarnings(ticker);
+  if (!next) return undefined;
+  return next.ymd ? etDaysUntil(next.ymd) : null;
 }
 
 /** Fetch RSI on daily AND weekly timeframe — both must confirm oversold for LEAP entry. */
@@ -182,6 +178,10 @@ export async function runLeapScan(): Promise<void> {
 
     // Gate 2: No earnings within 14 days
     const earningsDays = await getEarningsDays(ticker);
+    if (earningsDays === undefined) {
+      console.log(`[LEAP] ${ticker}: earnings calendar unavailable — skip`);
+      continue;
+    }
     if (earningsDays !== null && earningsDays <= EARNINGS_BLACKOUT_DAYS) {
       console.log(`[LEAP] ${ticker}: earnings in ${earningsDays} days — skip`);
       continue;

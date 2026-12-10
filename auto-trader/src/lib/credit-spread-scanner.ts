@@ -17,7 +17,14 @@
 import { findSpreadStrikes, getOptionGreeksForContract, type SpreadStrikeResult } from './options-chain.js';
 import { getSupabase, createAutoTradeEvent } from './supabase.js';
 import { recordTradeClose } from './trade-closer.js';
-import { finalizeSpreadClose } from './spread-close-finalizer.js';
+import {
+  finalizeSpreadClose,
+  fetchFills,
+  checkCloseOrderGuard,
+  noteCancelledCloseOrder,
+  stampCloseOrder,
+} from './spread-close-finalizer.js';
+import { spreadCashPerShare, isValidQuote, creditSpreadStopValue, riskCapContracts, isInvertedCreditEntry } from './spread-fills.js';
 import { ACTIVE_STATUSES } from '../../../shared/trade-status-sets.js';
 import { fetchDailyBars, fetchQuote, sma as calcSma } from './yahoo-finance.js';
 import { isConnected, placeVerticalSpreadOrder, getDefaultAccount, cancelOrder } from '../ib-connection.js';
@@ -26,6 +33,12 @@ import {
   fetchExpiryDayClose,
   invertedSpreadSettledPnl,
   parseDebitFromHoldNote,
+  dteEt,
+  isPastExpiry,
+  isRegularTradingHours,
+  normalizeYmd,
+  earningsWindow,
+  daysBetweenYmd,
   type OptionRight,
 } from './option-settlement.js';
 
@@ -35,6 +48,8 @@ const PREFERRED_CREDIT_PCT = 0.40;     // Tony's sweet spot: 40%+
 const MAX_RISK_PCT = 0.02;             // max 2% of account per trade
 const MAX_SPREAD_POSITIONS = 8;        // max concurrent credit spreads
 const TARGET_DTE = 45;
+/** Earnings anywhere in this window blocks entry (the strike finder can pick an expiry past TARGET_DTE). */
+const EARNINGS_LOOKAHEAD_DAYS = TARGET_DTE + 7;
 const MIN_STOCK_PRICE = 20;
 const MAX_PORTFOLIO_SPREAD_RISK = 0.30; // circuit breaker: max 30% of account in spread risk
 const PULLBACK_THRESHOLD_PCT = 3;      // stock pulled back ≥3% from recent high = entry signal
@@ -95,15 +110,25 @@ async function getStockQuote(ticker: string): Promise<{ price: number; change: n
   return null;
 }
 
-async function getEarningsDate(ticker: string): Promise<Date | null> {
+/**
+ * Next earnings date within `horizonDays` of today (ET). Returns null when the Finnhub call fails —
+ * callers must skip the ticker. `daysAway: null` means no earnings in the window.
+ * Finnhub returns [] for this endpoint unless from/to are passed.
+ */
+export async function getUpcomingEarnings(
+  ticker: string,
+  horizonDays: number,
+): Promise<{ date: string | null; daysAway: number | null } | null> {
+  const { from, to } = earningsWindow(horizonDays);
   const data = await finnhubFetch<{ earningsCalendar?: Array<{ date?: string }> }>(
-    `https://finnhub.io/api/v1/calendar/earnings?symbol=${ticker}&token=${FINNHUB_KEY}`
+    `https://finnhub.io/api/v1/calendar/earnings?symbol=${ticker}&from=${from}&to=${to}&token=${FINNHUB_KEY}`
   );
-  const future = (data?.earningsCalendar ?? [])
-    .map(e => e.date ? new Date(e.date) : null)
-    .filter((d): d is Date => d !== null && d > new Date())
-    .sort((a, b) => a.getTime() - b.getTime());
-  return future[0] ?? null;
+  if (!data) return null;
+  const next = (data.earningsCalendar ?? [])
+    .map(e => normalizeYmd(e.date))
+    .filter((d): d is string => d !== null && d >= from && d <= to)
+    .sort()[0];
+  return next ? { date: next, daysAway: daysBetweenYmd(from, next) } : { date: null, daysAway: null };
 }
 
 /**
@@ -200,17 +225,15 @@ async function scanTickerForSpread(
   }
   checks.trend = `${trend.direction}_pullback:${trend.pullbackPct.toFixed(1)}%`;
 
-  // Gate 4: Earnings blackout — skip if earnings within 45 days (would be inside spread duration)
-  const earningsDate = await getEarningsDate(ticker);
-  if (earningsDate) {
-    const daysToEarnings = Math.ceil((earningsDate.getTime() - Date.now()) / 86_400_000);
-    if (daysToEarnings <= TARGET_DTE) {
-      return { ticker, skipped: true, reason: `earnings_in_${daysToEarnings}d` };
-    }
-    checks.earnings = `${daysToEarnings}d_away_ok`;
-  } else {
-    checks.earnings = 'no_data';
+  // Gate 4: Earnings blackout — skip if earnings fall inside the spread's life. Fail closed on API errors.
+  const earnings = await getUpcomingEarnings(ticker, EARNINGS_LOOKAHEAD_DAYS);
+  if (!earnings) {
+    return { ticker, skipped: true, reason: 'earnings_data_unavailable' };
   }
+  if (earnings.daysAway !== null) {
+    return { ticker, skipped: true, reason: `earnings_in_${earnings.daysAway}d` };
+  }
+  checks.earnings = `none_within_${EARNINGS_LOOKAHEAD_DAYS}d`;
 
   // Gate 4.5: IV rank — only enter spreads in elevated-IV environments.
   // Selling for 33% of width when IVR=10 gives inadequate premium for the risk.
@@ -232,7 +255,11 @@ async function scanTickerForSpread(
   // Gate 6: Position sizing — max 2% of account
   const riskPerContract = (spread.width - spread.netCredit) * 100;
   const maxRiskAllowed = accountBalance * MAX_RISK_PCT;
-  const contracts = Math.max(1, Math.floor(maxRiskAllowed / riskPerContract));
+  const sizing = riskCapContracts(riskPerContract, accountBalance, MAX_RISK_PCT);
+  if (!sizing.ok) {
+    return { ticker, skipped: true, reason: sizing.reason };
+  }
+  const contracts = sizing.contracts;
   const totalMaxLoss = riskPerContract * contracts;
   checks.sizing = `${contracts}x_risk:$${totalMaxLoss.toFixed(0)}_max:$${maxRiskAllowed.toFixed(0)}`;
 
@@ -473,7 +500,7 @@ async function executeCreditSpread(ticket: CreditSpreadTicket): Promise<void> {
     return;
   }
 
-  await sb.from('paper_trades').insert({
+  const { error: insertErr } = await sb.from('paper_trades').insert({
     ticker: ticket.ticker,
     mode: 'CREDIT_SPREAD',
     signal: 'SELL',
@@ -502,6 +529,19 @@ async function executeCreditSpread(ticket: CreditSpreadTicket): Promise<void> {
     notes: `${ticket.direction}: sell $${ticket.sellStrike} / buy $${ticket.buyStrike} exp ${expiryIso} | ${ticket.contracts}x | credit $${(ticket.netCredit * 100 * ticket.contracts).toFixed(0)}`,
     scanner_reason: `Credit ${(ticket.creditPct * 100).toFixed(0)}% of $${ticket.width} width | pullback ${ticket.pullbackPct.toFixed(1)}% | risk $${ticket.maxLoss.toFixed(0)}`,
   });
+
+  if (insertErr) {
+    console.error(`[Credit Spread] CRITICAL: IB order #${ibOrderId} placed for ${ticket.ticker} but paper_trades insert failed — ${insertErr.message}`);
+    await createAutoTradeEvent({
+      ticker: ticket.ticker,
+      mode: 'CREDIT_SPREAD',
+      event_type: 'error',
+      action: 'failed',
+      message: `[Credit Spread] ⚠️ CRITICAL: ${ticket.direction} ${ticket.sellStrike}/${ticket.buyStrike} x${ticket.contracts} order #${ibOrderId} is live in IB but the paper_trades insert failed (${insertErr.message}) — position is untracked, check IB`,
+      metadata: { ibOrderId, direction: ticket.direction, sellStrike: ticket.sellStrike, buyStrike: ticket.buyStrike, expiry: ticket.expiry, contracts: ticket.contracts, error: insertErr.message },
+    }).catch(() => {});
+    return;
+  }
 
   await createAutoTradeEvent({
     ticker: ticket.ticker,
@@ -620,11 +660,14 @@ export async function manageCreditSpreadPositions(): Promise<void> {
       // Compute DTE early — expiry backstop must NOT be blocked by a stale close stamp.
       // Jul 20 2026: AMD/ALAB/CRDO sat FILLED with unfilled close IDs for 33 days → assigned
       // into orphan shorts → reconcileIBShorts covered at ~−$22.6k.
-      const expiryDate = pos.option_expiry ? new Date(pos.option_expiry) : null;
-      const dte = expiryDate ? Math.ceil((expiryDate.getTime() - Date.now()) / 86_400_000) : 999;
+      // ET calendar: dte is 0 for all of expiry day; settlement waits until isPastExpiry (16:15 ET).
+      const dte = dteEt(pos.option_expiry);
+      const pastExpiry = isPastExpiry(pos.option_expiry);
+
+      if ((await checkCloseOrderGuard(pos, '[Credit Spread Manager]')) === 'wait') continue;
 
       // Close order in-flight: only skip while the order is young AND unfilled AND not near expiry.
-      // Otherwise cancel + clear ib_close_order_id and resume management / expiry settlement.
+      // Otherwise cancel + clear ib_close_order_id; a replacement is placed on a later cycle.
       if (pos.ib_close_order_id) {
         const closeOrderId = Number(pos.ib_close_order_id);
         const { data: closeFills } = await sb
@@ -653,35 +696,51 @@ export async function manageCreditSpreadPositions(): Promise<void> {
         const placedAt = closeEv?.[0]?.created_at ? new Date(closeEv[0].created_at as string).getTime() : 0;
         const ageMs = placedAt > 0 ? Date.now() - placedAt : Number.POSITIVE_INFINITY;
         const nearExpiry = dte <= STALE_CLOSE_NEAR_EXPIRY_DTE;
-        const expired = dte <= 0;
         const agedOut = ageMs >= STALE_CLOSE_ORDER_MS;
 
-        if (!expired && !nearExpiry && !agedOut) {
+        // Expiry day before the close: the working order is the only way out before IB settles at 4 PM.
+        if (dte <= 0 && !pastExpiry) {
+          console.log(`[Credit Spread Manager] ${pos.ticker}: expiry day — keeping working close #${closeOrderId} (${(ageMs / 60_000).toFixed(0)}m old)`);
+          continue;
+        }
+
+        if (!pastExpiry && !nearExpiry && !agedOut) {
           console.log(`[Credit Spread Manager] ${pos.ticker}: close order #${closeOrderId} in-flight (${(ageMs / 60_000).toFixed(0)}m old, ${dte}DTE) — waiting for fill`);
           continue;
         }
 
+        let cancelSent = false;
         if (isConnected() && Number.isFinite(closeOrderId)) {
           try {
             cancelOrder(closeOrderId);
+            cancelSent = true;
             console.log(`[Credit Spread Manager] ${pos.ticker}: cancelled stale unfilled close #${closeOrderId}`);
           } catch (cancelErr) {
             console.warn(`[Credit Spread Manager] ${pos.ticker}: cancel stale close #${closeOrderId} failed — ${cancelErr instanceof Error ? cancelErr.message : cancelErr}`);
           }
         }
-        await sb.from('paper_trades').update({ ib_close_order_id: null, close_reason: null }).eq('id', pos.id);
-        pos.ib_close_order_id = null;
-        const reason = expired ? 'past_expiry' : nearExpiry ? 'near_expiry' : 'aged_out';
-        console.warn(`[Credit Spread Manager] ${pos.ticker}: cleared stale ib_close_order_id #${closeOrderId} (${reason}, age=${(ageMs / 3_600_000).toFixed(1)}h, dte=${dte}) — resuming management`);
+        // A live order must stay stamped until it is cancelled; after expiry it is dead either way.
+        if (!cancelSent && !pastExpiry) {
+          console.warn(`[Credit Spread Manager] ${pos.ticker}: stale close #${closeOrderId} not cancelled (IB connected: ${isConnected()}) — keeping it stamped, retrying next cycle`);
+          continue;
+        }
+        const { error: clearErr } = await sb.from('paper_trades').update({ ib_close_order_id: null, close_reason: null }).eq('id', pos.id);
+        if (clearErr) {
+          console.warn(`[Credit Spread Manager] ${pos.ticker}: failed to clear stale close #${closeOrderId} — ${clearErr.message}`);
+          continue;
+        }
+        noteCancelledCloseOrder(pos.id, closeOrderId, (pos.close_reason as string | null) ?? null);
+        const reason = pastExpiry ? 'past_expiry' : nearExpiry ? 'near_expiry' : 'aged_out';
+        console.warn(`[Credit Spread Manager] ${pos.ticker}: cleared stale ib_close_order_id #${closeOrderId} (${reason}, age=${(ageMs / 3_600_000).toFixed(1)}h, dte=${dte}) — resuming next cycle`);
         await createAutoTradeEvent({
           ticker: pos.ticker,
           mode: 'CREDIT_SPREAD',
           event_type: 'warning',
           action: 'proceeding',
-          message: `Cleared stale unfilled close #${closeOrderId} (${reason}, ${dte}DTE) — expiry/management unblocked`,
+          message: `Cleared stale unfilled close #${closeOrderId} (${reason}, ${dte}DTE) — expiry/management resumes next cycle`,
           metadata: { closeOrderId, reason, dte, ageMs, reconcile_type: 'stale_close_cleared' },
         });
-        // Fall through — do not continue
+        continue;
       }
 
       // Bear Put Debit positions confirmed via IB screenshots — close direction is
@@ -691,7 +750,7 @@ export async function manageCreditSpreadPositions(): Promise<void> {
       if ((pos.notes as string | null)?.startsWith('BEAR_PUT_DEBIT_HOLD')) {
         // Bookkeeping only (no orders): once expired, settle with the correct debit-spread
         // payoff so the row stops sitting open forever (and blocking the position cap).
-        if (dte <= 0) {
+        if (pastExpiry) {
           const settled = await settleExpiredInvertedSpread(pos);
           if (settled) continue;
         }
@@ -705,27 +764,23 @@ export async function manageCreditSpreadPositions(): Promise<void> {
         continue;
       }
 
-      // Post-fill debit detector: if a "BULL_PUT" credit order filled as a net debit
+      const netCredit = pos.spread_net_credit ?? pos.entry_price ?? 0;
+      const maxGainPerShare = netCredit;
+      const contracts = pos.option_contracts ?? pos.quantity ?? 1;
+      const maxGainTotal = maxGainPerShare * 100 * contracts;
+
+      // Post-fill debit detector: if a credit order (BULL_PUT or BEAR_CALL) filled as a net debit
       // (bought expensive leg / sold cheap), legs are inverted — freeze auto-close.
       if (
-        pos.spread_type === 'BULL_PUT' &&
+        (pos.spread_type === 'BULL_PUT' || pos.spread_type === 'BEAR_CALL') &&
         pos.ib_order_id &&
         !(pos.notes as string | null)?.includes('BEAR_PUT_DEBIT_HOLD')
       ) {
-        const { data: entryFills } = await sb
-          .from('ib_fills')
-          .select('side, quantity, fill_price')
-          .eq('order_id', Number(pos.ib_order_id));
-        if (entryFills && entryFills.length >= 2) {
-          let sold = 0;
-          let bought = 0;
-          for (const f of entryFills) {
-            const notional = Number(f.fill_price) * Number(f.quantity);
-            if (f.side === 'SLD') sold += notional;
-            else if (f.side === 'BOT') bought += notional;
-          }
-          const netCreditPerShare = (sold - bought) / Math.max(1, pos.option_contracts ?? pos.quantity ?? 1);
-          if (netCreditPerShare < -0.05) {
+        const entryFills = await fetchFills(Number(pos.ib_order_id));
+        const entryCash = spreadCashPerShare(entryFills, contracts);
+        if (entryCash.cash !== null) {
+          const netCreditPerShare = entryCash.cash;
+          if (isInvertedCreditEntry(pos.spread_type, netCreditPerShare)) {
             const holdNote = `BEAR_PUT_DEBIT_HOLD | entry filled as net debit $${Math.abs(netCreditPerShare).toFixed(2)}/sh (order #${pos.ib_order_id}) — auto-close blocked`;
             await sb.from('paper_trades').update({
               notes: holdNote,
@@ -735,7 +790,7 @@ export async function manageCreditSpreadPositions(): Promise<void> {
               mode: 'CREDIT_SPREAD',
               event_type: 'error',
               action: 'failed',
-              message: `[Credit Spread] ⚠️ CRITICAL: ${pos.ticker} ${pos.spread_short_strike}/${pos.spread_long_strike} filled as DEBIT (inverted legs). Auto-close blocked — manage manually in IB.`,
+              message: `[Credit Spread] ⚠️ CRITICAL: ${pos.ticker} ${pos.spread_type} ${pos.spread_short_strike}/${pos.spread_long_strike} filled as DEBIT (inverted legs). Auto-close blocked — manage manually in IB.`,
               metadata: { netCreditPerShare, ibOrderId: pos.ib_order_id, reconcile_type: 'inverted_spread_debit' },
             });
             console.error(`[Credit Spread Manager] ${pos.ticker}: inverted debit fill detected (net $${netCreditPerShare.toFixed(2)}) — BEAR_PUT_DEBIT_HOLD`);
@@ -744,20 +799,13 @@ export async function manageCreditSpreadPositions(): Promise<void> {
         }
       }
 
-      const netCredit = pos.spread_net_credit ?? pos.entry_price ?? 0;
-      const maxGainPerShare = netCredit;
-      const contracts = pos.option_contracts ?? pos.quantity ?? 1;
-      const maxGainTotal = maxGainPerShare * 100 * contracts;
-
-      // ── Expiry backstop (dte ≤ 0) ──────────────────────────────────────────────────
+      // ── Expiry backstop (after expiry only) ────────────────────────────────────────
       // The 21 DTE time-exit should have closed this spread weeks ago. If it somehow
-      // slipped through (repeated IB order failures, connectivity gaps), settle it now
-      // based on moneyness. This prevents spreads from sitting open indefinitely after
-      // their expiry date.
-      if (dte <= 0) {
-        // Attempt a live quote to determine moneyness; fall back to max-loss if unavailable.
-        const expiryQuote = await getStockQuote(pos.ticker);
-        const stockPx = expiryQuote?.price ?? null;
+      // slipped through (repeated IB order failures, connectivity gaps), settle it at the
+      // expiry-day close once IB has settled it. Never during expiry day — a 10 AM quote is not
+      // the 4 PM settlement price.
+      if (pastExpiry) {
+        const expiryYmd = normalizeYmd(pos.option_expiry) as string;
         const spreadWidth = pos.spread_long_strike && pos.spread_short_strike
           ? Math.abs(pos.spread_long_strike - pos.spread_short_strike)
           : 0;
@@ -778,11 +826,16 @@ export async function manageCreditSpreadPositions(): Promise<void> {
           .order('closed_at', { ascending: false })
           .limit(1);
         const cover = coverRows?.[0] as { id: string; pnl: number | null; ib_pnl: number | null; closed_at: string } | undefined;
+        const stockPx = cover ? null : await fetchExpiryDayClose(pos.ticker, expiryYmd);
+        if (!cover && (stockPx === null || !(spreadWidth > 0))) {
+          console.warn(`[Credit Spread Manager] ${pos.ticker}: expired ${expiryYmd} but ${stockPx === null ? 'expiry-day close not final/unavailable' : 'strikes missing'} — settlement deferred (will retry)`);
+          continue;
+        }
         if (cover) {
           settledPnl = 0;
           closeReason = 'expired_assigned_covered';
           settlementNotes = `Spread expired; stock cover P&L on paper_trade ${cover.id} (pnl=${cover.ib_pnl ?? cover.pnl}). Stale close unblocked ${new Date().toISOString()}.`;
-        } else if (stockPx !== null && spreadWidth > 0) {
+        } else if (stockPx !== null) {
           if (pos.spread_type === 'BULL_PUT') {
             if (stockPx < (pos.spread_long_strike ?? 0)) {
               // Stock below both legs → max loss
@@ -806,18 +859,11 @@ export async function manageCreditSpreadPositions(): Promise<void> {
               closeReason = 'expired_partial_loss';
             }
           }
-        } else if (stockPx === null) {
-          // Can't get quote — conservatively assume max loss to avoid phantom profits
-          settledPnl = maxGainTotal - (spreadWidth > 0 ? spreadWidth * 100 * contracts : maxGainTotal * 2);
-          closeReason = 'expired_max_loss';
-          console.warn(`[Credit Spread Manager] ${pos.ticker}: expired with no quote — recording max loss conservatively`);
         }
 
         // Stamp closed_at on the expiry date (not "now") so late settlements don't
         // inflate Today's Activity on the day the zombie was finally cleaned up.
-        const expiryClosedAt = pos.option_expiry
-          ? `${pos.option_expiry}T20:00:00.000Z`
-          : new Date().toISOString();
+        const expiryClosedAt = `${expiryYmd}T20:00:00.000Z`;
 
         await recordTradeClose({
           tradeId: pos.id,
@@ -868,12 +914,15 @@ export async function manageCreditSpreadPositions(): Promise<void> {
           getOptionGreeksForContract(pos.ticker, pos.spread_short_strike, expiryStr, spreadRight, quote.price).catch(() => null),
           getOptionGreeksForContract(pos.ticker, pos.spread_long_strike, expiryStr, spreadRight, quote.price).catch(() => null),
         ]);
-        if (shortGreeks && longGreeks) {
-          // Live greeks available — use actual bid/ask
+        if (isValidQuote(shortGreeks) && isValidQuote(longGreeks)) {
+          // Live two-sided quotes on both legs — use actual bid/ask
           const buybackCost = shortGreeks.ask - longGreeks.bid;
           currentSpreadValue = Math.max(0, buybackCost);
           pricingSource = 'greeks';
         } else {
+          if (shortGreeks && longGreeks) {
+            console.log(`[Credit Spread Manager] ${pos.ticker}: leg quotes not usable (short ${shortGreeks.bid}/${shortGreeks.ask}, long ${longGreeks.bid}/${longGreeks.ask}) — intrinsic estimate instead`);
+          }
           // Greeks unavailable — estimate from intrinsic value using stock price.
           // For a BULL_PUT spread, intrinsic value of the spread = max(0, short_strike - stock)
           // capped at the spread width. Add a small time-value buffer (10% of width).
@@ -916,8 +965,7 @@ export async function manageCreditSpreadPositions(): Promise<void> {
       // trade up to its full width. Cap at 90% of width so we always have a reachable stop.
       // BEAR_CALL short strike is the LOWER one; a signed width made this stop −$18 on
       // AMZN 250/270 (Dec 10) and stopped the spread out on its first check.
-      const spreadWidth = Math.abs(pos.spread_short_strike - pos.spread_long_strike);
-      const stopSpreadValue = Math.min(2 * netCredit, spreadWidth * 0.90);
+      const stopSpreadValue = creditSpreadStopValue(netCredit, pos.spread_short_strike, pos.spread_long_strike);
       if (currentSpreadValue >= stopSpreadValue) {
         closeReason = 'stop_loss_100pct';
       }
@@ -932,6 +980,19 @@ export async function manageCreditSpreadPositions(): Promise<void> {
 
       if (closeReason) {
         console.log(`[Credit Spread Manager] ${pos.ticker} → ${closeReason} (P&L: $${pnlTotal.toFixed(0)}, ${pnlPctOfMaxGain.toFixed(0)}% of max gain, ${dte} DTE, priced via ${pricingSource})`);
+
+        if (!isRegularTradingHours()) {
+          console.warn(`[Credit Spread Manager] ${pos.ticker} ${closeReason} triggered outside 9:30–16:00 ET — close deferred to the next market-hours cycle`);
+          await createAutoTradeEvent({
+            ticker: pos.ticker,
+            mode: 'CREDIT_SPREAD',
+            event_type: 'warning',
+            action: 'skipped',
+            message: `${pos.spread_type} ${pos.spread_short_strike}/${pos.spread_long_strike}: ${closeReason} triggered outside market hours (priced via ${pricingSource}) — no order placed, re-checking next market-hours cycle`,
+            metadata: { closeReason, estimatedPnl: pnlTotal, dte, pricingSource, deferred: 'outside_rth' },
+          }).catch(() => {});
+          continue;
+        }
 
         // Place IB buy-to-close spread order before marking CLOSED
         let ibCloseOrderId: number | null = null;
@@ -956,17 +1017,16 @@ export async function manageCreditSpreadPositions(): Promise<void> {
             });
             ibCloseOrderId = closeResult.orderId;
             console.log(`[Credit Spread Manager] IB buy-to-close dispatched for ${pos.ticker} (order #${ibCloseOrderId})`);
-            // Pre-stamp ib_close_order_id immediately so the trigger can match incoming
-            // fill events even if recordTradeClose() hasn't written to the DB yet.
-            // Without this, fills arriving before the recordTradeClose write create ghost records.
-            await getSupabase().from('paper_trades').update({
-              ib_close_order_id: String(ibCloseOrderId),
-              // Intended reason, kept so finalizeSpreadClose() can record why it closed.
-              close_reason: closeReason,
-            }).eq('id', pos.id);
           } catch (ibErr) {
             console.warn(`[Credit Spread Manager] IB buy-to-close FAILED for ${pos.ticker}: ${ibErr instanceof Error ? ibErr.message : ibErr}`);
           }
+        }
+
+        if (ibCloseOrderId) {
+          // Pre-stamp ib_close_order_id immediately so the trigger can match incoming
+          // fill events even if recordTradeClose() hasn't written to the DB yet.
+          // Without this, fills arriving before the recordTradeClose write create ghost records.
+          await stampCloseOrder(pos, ibCloseOrderId, closeReason, '[Credit Spread Manager]');
         }
 
         if (!ibCloseOrderId) {
@@ -982,24 +1042,16 @@ export async function manageCreditSpreadPositions(): Promise<void> {
               metadata: { closeReason, pnl: pnlTotal, dte, pnlPctOfMaxGain },
             });
           } else {
-            // IB disconnected — fall back to estimated P&L close so the position doesn't run dark
-            await recordTradeClose({
-              tradeId: pos.id,
-              closePrice: currentSpreadValue,
-              closeReason,
-              status: 'CLOSED',
-              accountType: 'paper',
-              overridePnl: pnlTotal,
-              overridePnlPct: maxGainTotal > 0 ? (pnlTotal / maxGainTotal) * 100 : 0,
-              overridePnlSource: 'estimated',
-            });
+            // IB disconnected — the spread is still open at IB. Leave the row unchanged and retry;
+            // booking an estimated close here produced a fake +$27,153 on AMZN BEAR_CALL (Jul 27).
+            console.warn(`[Credit Spread Manager] ${pos.ticker} — close trigger ${closeReason} but IB disconnected, leaving position open for retry`);
             await createAutoTradeEvent({
               ticker: pos.ticker,
               mode: 'CREDIT_SPREAD',
               event_type: 'warning',
-              action: 'closed',
-              message: `Closed ${pos.spread_type}: ${pos.spread_short_strike}/${pos.spread_long_strike} | ${closeReason} | P&L $${pnlTotal.toFixed(0)} (estimated — IB disconnected, priced via ${pricingSource})`,
-              metadata: { closeReason, pnl: pnlTotal, dte, pnlPctOfMaxGain, pricingSource },
+              action: 'skipped',
+              message: `${pos.spread_type} ${pos.spread_short_strike}/${pos.spread_long_strike}: ${closeReason} triggered but IB disconnected — no order placed, position left open for retry (est P&L $${pnlTotal.toFixed(0)}, priced via ${pricingSource})`,
+              metadata: { closeReason, estimatedPnl: pnlTotal, dte, pnlPctOfMaxGain, pricingSource },
             });
           }
           continue;
