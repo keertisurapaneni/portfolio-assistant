@@ -878,7 +878,8 @@ export async function manageCreditSpreadPositions(): Promise<void> {
           // For a BULL_PUT spread, intrinsic value of the spread = max(0, short_strike - stock)
           // capped at the spread width. Add a small time-value buffer (10% of width).
           const stockPx = quote.price;
-          const spreadWidth = pos.spread_short_strike - pos.spread_long_strike;
+          // BEAR_CALL short strike is the LOWER one — width must be absolute.
+          const spreadWidth = Math.abs(pos.spread_short_strike - pos.spread_long_strike);
           let intrinsic: number;
           if (pos.spread_type === 'BULL_PUT') {
             intrinsic = Math.min(spreadWidth, Math.max(0, pos.spread_short_strike - stockPx));
@@ -913,7 +914,9 @@ export async function manageCreditSpreadPositions(): Promise<void> {
       // Safety cap: if 2× credit > 90% of spread width (high-credit spreads, common in
       // elevated-IV environments), that threshold is unreachable — the spread can only
       // trade up to its full width. Cap at 90% of width so we always have a reachable stop.
-      const spreadWidth = pos.spread_short_strike - pos.spread_long_strike;
+      // BEAR_CALL short strike is the LOWER one; a signed width made this stop −$18 on
+      // AMZN 250/270 (Dec 10) and stopped the spread out on its first check.
+      const spreadWidth = Math.abs(pos.spread_short_strike - pos.spread_long_strike);
       const stopSpreadValue = Math.min(2 * netCredit, spreadWidth * 0.90);
       if (currentSpreadValue >= stopSpreadValue) {
         closeReason = 'stop_loss_100pct';
