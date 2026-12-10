@@ -13,10 +13,15 @@ Status key: **Done** = code written and tested locally, not deployed. **In progr
 | # | Bug | Evidence | Fix | Status |
 |---|-----|----------|-----|--------|
 | X1 | No check compares IB option positions with the DB. Short options with no DB row (from partial buy-backs and double scalp sells) go unnoticed and get assigned into untracked stock. | IB is short JNJ 255P (Dec 11), NVDA 133P (Dec 11) and DOCU 72P (Dec 24) with no open row. | New `lib/option-position-reconciler.ts`, run every 15 min from 10:00 to 3:45 ET. It buys back IB shorts that no open row accounts for, after the mismatch shows on 2 runs ≥10 min apart and no orders are working on that ticker. It needs a valid quote, records the trade before placing the order, and cancels and retries if the order doesn't fill. Long-side mismatches get an alert only. | Done (test: flags exactly the 3 above) |
-| X2 | The `ib_fills` trigger closes a whole row on the first partial close fill and leaves `pnl` stale. | JNJ was closed after 1 of 2 contracts were bought back. `pnl` disagrees with `ib_pnl` on PANW (wrong sign), HD, AAPL and META. | Migration `20261210000001_ib_fill_trigger_partial_close_guard.sql`: the close branch requires filled qty ≥ contracts (spreads excluded) and sets `pnl` = IB's realized P&L. | Needs consent |
-| X3 | The trigger is attached twice (`sync_ib_fill_trigger` + `trg_sync_ib_fill_paper`), so every fill runs it twice. | Seen in `pg_trigger`. | The same migration drops `trg_sync_ib_fill_paper`. | Needs consent |
+| X2 | The `ib_fills` trigger closes a whole row on the first partial close fill and leaves `pnl` stale. | JNJ was closed after 1 of 2 contracts were bought back. `pnl` disagrees with `ib_pnl` on PANW (wrong sign), HD, AAPL and META. | Migration `20261210000001_ib_fill_trigger_partial_close_guard.sql`: the close branch requires filled qty ≥ contracts (spreads excluded) and sets `pnl` = IB's realized P&L. A backtest of 41 December closes: 38 unchanged, and the only 2 that differ are JNJ and DOCU. | Applied Dec 10 |
+| X3 | The trigger is attached twice (`sync_ib_fill_trigger` + `trg_sync_ib_fill_paper`), so every fill runs it twice. | Seen in `pg_trigger`. | The same migration drops `trg_sync_ib_fill_paper`. | Applied Dec 10 |
 | X4 | `requestPositions()` dropped the option right, strike and expiry, so nothing could match options position by position. | — | `PositionData` gains `right`/`strike`/`expiry` for OPT positions. `placeOptionsOrder` accepts `preAllocatedOrderId`, so `ib_close_order_id` can be stamped before the fill arrives. | Done |
 | X5 | The Finnhub earnings lookup without `from`/`to` always returns `[]`, so the earnings gates never block. | MU (Dec 17) and NKE (Dec 16) appear only when a date range is passed. | Pass a date window, and fail closed on errors. Spreads: `getUpcomingEarnings()` with a window of today → target DTE + 7 days (52 days; it was 45). | Done |
+| X6 | Order IDs are reused after a restart: the counter is shared with market-data request ids, and IB's nextValidId only tracks real orders, so it can fall below ids already used. Fills and rows are matched by order id. | #301602 was issued twice on Dec 8 (QQQ and IWM sells). | `ib-connection.ts`: the counter is floored at the highest order id recorded in `ib_fills` / `paper_trades`. | Done |
+| X7 | No market-holiday calendar: weekday crons run on NYSE holidays, and the wheel scanner could queue GTC orders priced off stale data. | Dec 25 is a Friday. | `market-calendar.ts` adds `isMarketHoliday` (2026–2027). Every weekday cron goes through `tradingDayCron`, which skips holidays, and `isMarketHoursET` is holiday-aware. | Done |
+| X8 | Stock day trades ignore early closes: entry cutoff 3:30, EOD close 3:55, sweep 4:05. | Dec 24 closes at 1 PM. | Entry cutoff = close − 30 min, and the EOD close and sweep run at 12:55 and 1:05 PM on early-close days. | Done |
+| X9 | The stock-strategy auto-tuner reads stale `pnl`. | In the last 45 days, 11 of 31 day trades are off by more than $5 and 6 have the wrong sign (about $1.5K gap). | `auto-tune-strategy-config` uses `ib_pnl ?? pnl` everywhere. | Done |
+| X10 | The reconciler's buy-back retried at the same stale ask (delayed paper quotes). | DOCU at $0.97 didn't fill. | Each unfilled retry raises the limit by 5% of the ask (≥ $0.05), capped at about +25%. | Done |
 
 ## Wheel (cash-secured puts and covered calls)
 
@@ -87,7 +92,7 @@ Status key: **Done** = code written and tested locally, not deployed. **In progr
 - Early-close days (`market-calendar.ts`: 2026-11-27, 2026-12-24, 2027-11-26): the closes run at 12:30 and 12:45 PM, and entries are cut off earlier.
 - Exact expiry for scalps: a weekly is skipped when its Friday isn't listed (holiday weeks), rather than silently trading a later expiry.
 - The trigger migration also treats `metadata.close_order_ids` as known close orders (scalp partials re-stamp `ib_close_order_id`).
-- Market holidays aren't modelled (only early closes). The stock day-trade EOD jobs (3:45 and 3:55) have no early-close handling yet; that's in the day-trade audit.
+- Market holidays and the stock day-trade early close are handled (X7, X8).
 
 ## Deferred / next rounds
 
@@ -95,7 +100,10 @@ Status key: **Done** = code written and tested locally, not deployed. **In progr
 - A daily data sanity check (IB vs DB positions, P&L and ghost rows) with Slack alerts.
 - Run the `*.test.ts` files in CI.
 - A buy-back stop for short puts, and an ask-first option for the underwater rule (proposed, not approved).
-- PENG −88 stock short in IB: check why the stock short reconciler didn't catch it.
+- PENG −88 stock short in IB: check why the stock short reconciler didn't catch it (day-trade audit).
+- `softCloseDayTrades` (the 3:45 PM soft close in the invariants) is defined but never called (day-trade audit).
+- `options-chain.ts` returns mid − $0.05 as `mid` for every consumer, which biases wheel and spread profit-take and stop marks. The fix is to expose the raw mid and let callers choose; it changes pricing for wheel and spreads, so it goes in its own reviewed change.
+- Near-expiry spread closes: confirm the cancel, then re-place in the same pass.
 
 ## Ship checklist
 

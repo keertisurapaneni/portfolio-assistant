@@ -1,7 +1,7 @@
 /**
  * Run: npx tsx src/lib/option-position-reconciler.test.ts
  */
-import { findOrphanShorts, findUntrackedOptions, type OpenOptionRow } from './option-position-reconciler.js';
+import { findOrphanShorts, findUntrackedOptions, buybackLimit, type OpenOptionRow } from './option-position-reconciler.js';
 import type { PositionData } from '../ib-connection.js';
 
 function assert(cond: boolean, msg: string) {
@@ -86,5 +86,11 @@ assert(findOrphanShorts([opt('GFS', -1, 'P', 45, '20270115')],
 assert(findUntrackedOptions([opt('SPY', 1, 'P', 718, '20261211')],
   [row({ ticker: 'SPY', mode: 'OPTIONS_SCALP', signal: 'SELL', status: 'PARTIAL', option_strike: 718, option_expiry: '2026-12-11', option_contracts: 2, metadata: { contracts_remaining: 1 } })]).length === 0,
   'partial scalp uses contracts_remaining');
+
+// Retry pricing: first try at the ask, then +5% of the ask (min $0.05) per unfilled try, capped near +25%.
+assert(buybackLimit(0.97, 0) === 0.97, 'first try at ask');
+assert(buybackLimit(0.97, 1) === 1.02, 'second try +$0.05');
+assert(buybackLimit(6.85, 2) === 7.54, 'larger premium steps 5%');
+assert(buybackLimit(0.97, 20) === 1.27, 'capped');
 
 console.log('option-position-reconciler: all tests passed');

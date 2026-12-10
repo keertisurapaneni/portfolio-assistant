@@ -95,7 +95,15 @@ import { loadSwingCalibration, labelPendingSwingIdeas } from './lib/swing-idea-l
 import { generateSuggestedFinds, discoverDipStocks } from './lib/discovery.js';
 import { fetchRecentDailyCandles, detectCandlePatterns } from './lib/candle-patterns.js';
 import { runOptionsScan, autoTradeOption, getOptionsAutoTradeConfig } from './lib/options-scanner.js';
-import { isEarlyCloseDay } from './lib/market-calendar.js';
+import { isEarlyCloseDay, getMarketCloseMinutesET, isMarketHoliday } from './lib/market-calendar.js';
+
+/** Weekday jobs: skipped on NYSE holidays (no session, stale data, GTC orders would queue). */
+function tradingDayCron(expr: string, fn: () => unknown, opts?: { timezone: string }) {
+  return cron.schedule(expr, async () => {
+    if (isMarketHoliday()) return;
+    await fn();
+  }, opts);
+}
 import { getOptionsChain } from './lib/options-chain.js';
 import { runEarningsScan, closeExpiredEarningsPositions } from './lib/earnings-scanner.js';
 import { runWatchlistScreener } from './lib/watchlist-screener.js';
@@ -283,7 +291,8 @@ const FINNHUB_KEY = process.env.FINNHUB_API_KEY ?? '';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const STRATEGY_X_CONSECUTIVE_LOSS_LIMIT = 3;
 /** No new day-trade entries from 3:30 PM ET: softClose runs 3:45, hard close 3:55. */
-const DAY_TRADE_ENTRY_CUTOFF_MIN = 15 * 60 + 30;
+/** No new day trades in the last 30 min of the session (3:30 PM; 12:30 PM on early-close days). */
+const dayTradeEntryCutoffMin = () => getMarketCloseMinutesET() - 30;
 let _lastDailyVideoQueueLogDate = '';
 
 // ── Public API ───────────────────────────────────────────
@@ -306,7 +315,7 @@ export function startScheduler(): void {
 
   // Run every 15 minutes between 9:00-16:30 ET on weekdays (faster position management).
   // node-cron uses server-local time, so we use the TZ option.
-  _cronJob = cron.schedule('*/15 9-16 * * 1-5', () => {
+  _cronJob = tradingDayCron('*/15 9-16 * * 1-5', () => {
     runSchedulerCycle().catch(err => {
       console.error('[Scheduler] Cycle failed:', err);
       _lastRunResult = `error: ${err instanceof Error ? err.message : 'unknown'}`;
@@ -316,7 +325,7 @@ export function startScheduler(): void {
   });
 
   // Extra one-shot daily pass right after opening range finalizes (first-candle setups).
-  _firstCandleCronJob = cron.schedule('36 9 * * 1-5', () => {
+  _firstCandleCronJob = tradingDayCron('36 9 * * 1-5', () => {
     runSchedulerCycle().catch(err => {
       console.error('[Scheduler] First-candle cycle failed:', err);
       _lastRunResult = `error: ${err instanceof Error ? err.message : 'unknown'}`;
@@ -343,7 +352,7 @@ export function startScheduler(): void {
   // Dip-entry watcher: every 5 minutes during market hours (10:00–15:55 ET)
   // Detects when watchlist stocks drop ≥5% from 20-day high within an uptrend.
   // Alerts fire to the Options Log tab so you can act on premium entries.
-  cron.schedule('*/5 10-15 * * 1-5', () => {
+  tradingDayCron('*/5 10-15 * * 1-5', () => {
     runDipWatcher().catch(err => {
       console.error('[Dip Watcher] Failed:', err);
     });
@@ -352,7 +361,7 @@ export function startScheduler(): void {
 
   // Swing stop backstop: every 5 min, 9:40–15:58 ET (guard inside runStopBackstop).
   // Catches IB stop orders that fail to fire (Nov 5 2026: UNH/AMZN/ADBE held below stop overnight).
-  cron.schedule('*/5 9-15 * * 1-5', () => {
+  tradingDayCron('*/5 9-15 * * 1-5', () => {
     runStopBackstop().catch(err => {
       console.error('[StopBackstop] Failed:', err);
     });
@@ -363,33 +372,37 @@ export function startScheduler(): void {
   // unintended overnight holds. Bracket TP/SL orders handle the natural close during
   // the day; this sweep only catches any that didn't fill by market close.
   // Options scalps expire naturally at 4 PM; options-manager.ts cleans them up after 4:15 PM.
-  cron.schedule('55 15 * * 1-5', async () => {
+  const runDayTradeEodClose = async () => {
     const config = await loadConfig();
     if (config.dayTradeAutoClose) {
       await closeAllDayTrades(config);
     } else {
       log('EOD day-trade sweep skipped (day_trade_auto_close disabled)');
     }
-  }, { timezone: 'America/New_York' });
-  log('EOD day-trade safety close: 3:55 PM ET');
+  };
+  tradingDayCron('55 15 * * 1-5', async () => { if (!isEarlyCloseDay()) await runDayTradeEodClose(); }, { timezone: 'America/New_York' });
+  tradingDayCron('55 12 * * 1-5', async () => { if (isEarlyCloseDay()) await runDayTradeEodClose(); }, { timezone: 'America/New_York' });
+  log('EOD day-trade safety close: 3:55 PM ET (12:55 PM on early-close days)');
 
   // 4:05 PM safety sweep — catches day trades placed in the 3:55–4:00 PM window
   // that the primary EOD sweep missed (e.g. scanner fired at exactly 3:55 PM).
   // Market is closed; any remaining FILLED/SUBMITTED day trades must be marked closed.
-  cron.schedule('5 16 * * 1-5', async () => {
+  const runDayTradeSafetySweep = async () => {
     const config = await loadConfig();
     if (config.dayTradeAutoClose) {
-      log('[EOD Safety] 4:05 PM sweep — catching any trades placed after 3:55 PM EOD run');
+      log('[EOD Safety] Post-close sweep — catching any trades placed after the EOD run');
       await closeAllDayTrades(config);
     }
     // Day-trade TP/SL are GTC: cancel any left behind by a trade that closed today.
     await cancelOrphanedBracketOrders().catch(err =>
-      log(`[BracketCleanup] 4:05 PM run failed: ${err instanceof Error ? err.message : err}`));
-  }, { timezone: 'America/New_York' });
+      log(`[BracketCleanup] Post-close run failed: ${err instanceof Error ? err.message : err}`));
+  };
+  tradingDayCron('5 16 * * 1-5', async () => { if (!isEarlyCloseDay()) await runDayTradeSafetySweep(); }, { timezone: 'America/New_York' });
+  tradingDayCron('5 13 * * 1-5', async () => { if (isEarlyCloseDay()) await runDayTradeSafetySweep(); }, { timezone: 'America/New_York' });
 
   // 4:05 PM — promote today's profitable day-trade tickers to the scanner watchlist
   // so they get re-scanned tomorrow. Runs after EOD close (3:55) settles.
-  cron.schedule('5 16 * * 1-5', async () => {
+  tradingDayCron('5 16 * * 1-5', async () => {
     try {
       await promoteDayTradeGainersToWatchlist();
     } catch (err) {
@@ -402,7 +415,7 @@ export function startScheduler(): void {
   // short or long positions that survived the EOD sweep (the sweep only checks
   // paper_trades, so desynced records can leave orphaned positions). Runs while
   // extended hours still allow position queries.
-  cron.schedule('10 16 * * 1-5', async () => {
+  tradingDayCron('10 16 * * 1-5', async () => {
     try {
       log('[EOD Position Check] Verifying no orphaned positions remain on IB...');
       const [shortResult, longResult] = await Promise.all([reconcileIBShorts(), reconcileIBLongs()]);
@@ -457,7 +470,7 @@ export function startScheduler(): void {
 
   // EOD reconciliation — 4:15 PM ET: compare today's IB executions against paper_trades,
   // correct any fill_price / P&L discrepancies, and recalculate global performance.
-  cron.schedule('15 16 * * 1-5', async () => {
+  tradingDayCron('15 16 * * 1-5', async () => {
     try {
       const paperConn = getConnectionForAccount('paper');
       const ibRealizedPnl = paperConn.isConnected() ? (paperConn.getDailyPnL().realizedPnL ?? undefined) : undefined;
@@ -470,7 +483,7 @@ export function startScheduler(): void {
 
   // EOD loss analysis — 4:20 PM ET: if the day had more losers than winners across
   // multiple tickers, diagnose which strategy/signal type caused it and why.
-  cron.schedule('20 16 * * 1-5', async () => {
+  tradingDayCron('20 16 * * 1-5', async () => {
     try {
       await runEndOfDayAnalysis();
     } catch (err) {
@@ -482,7 +495,7 @@ export function startScheduler(): void {
   // Nightly pre-session ORB scan — 4:25 PM ET: after market close + reconciliation.
   // Computes key S/R levels from prior day price action for each ticker in the
   // ORB universe and upserts conditional bracket setups for tomorrow's open.
-  cron.schedule('25 16 * * 1-5', async () => {
+  tradingDayCron('25 16 * * 1-5', async () => {
     try {
       await runNightlyPresessionScan();
     } catch (err) {
@@ -493,7 +506,7 @@ export function startScheduler(): void {
 
   // Swing idea labeling — 4:40 PM ET: replay each logged swing idea's bracket on today's
   // completed daily bars (swing_idea_log). Feeds the calibrated win probability.
-  cron.schedule('40 16 * * 1-5', async () => {
+  tradingDayCron('40 16 * * 1-5', async () => {
     try {
       const cfg = await loadConfig();
       const res = await labelPendingSwingIdeas(cfg.swingMaxHoldDays ?? 5);
@@ -506,7 +519,7 @@ export function startScheduler(): void {
 
   // Earnings IV-crush scanner — 2:30 PM ET, enter calendar spreads for tonight's AMC
   // and tomorrow morning's BMO earnings announcements.
-  cron.schedule('30 14 * * 1-5', async () => {
+  tradingDayCron('30 14 * * 1-5', async () => {
     try {
       const cfg = await loadConfig();
       if (!isModeEnabled(cfg, 'EARNINGS_CALENDAR')) return;
@@ -518,7 +531,7 @@ export function startScheduler(): void {
 
   // Earnings IV-crush exit — 9:45 AM ET, close all open calendar spreads from prior day.
   // IV crush has occurred by this point; the front-month premium has collapsed.
-  cron.schedule('45 9 * * 1-5', async () => {
+  tradingDayCron('45 9 * * 1-5', async () => {
     try {
       await closeExpiredEarningsPositions();
     } catch (err) {
@@ -530,7 +543,7 @@ export function startScheduler(): void {
 
   // Morning brief — runs 8:00 AM ET weekdays, before market open
   // Fetches Finnhub news + earnings + economic calendar, synthesizes via Llama 70B
-  cron.schedule('0 8 * * 1-5', async () => {
+  tradingDayCron('0 8 * * 1-5', async () => {
     try {
       log('[Scheduler] Running morning brief generation...');
       await generateMorningBrief();
@@ -583,7 +596,7 @@ export function startScheduler(): void {
   // Credit spread scan — Mon-Fri 10:30 AM ET.
   // Scans for vertical credit spread entries (bull puts / bear calls).
   // Executes qualifying trades automatically (≥40% credit/width, trend-following pullbacks).
-  cron.schedule('30 10 * * 1-5', async () => {
+  tradingDayCron('30 10 * * 1-5', async () => {
     try {
       log('[Scheduler] Running credit spread scan...');
       const { runCreditSpreadScan } = await import('./lib/credit-spread-scanner.js');
@@ -599,7 +612,7 @@ export function startScheduler(): void {
   // Scans bear_put_eligible high-beta watchlist for overbought stocks showing breakdown.
   // Entry: RSI>70 recently + extended above 20 SMA + breakdown confirmation (< prior low or < 5 EMA).
   // Auto-executes Bear Put Debit Spreads (buy ATM put + sell 20-delta OTM put, 45 DTE, max $800 debit).
-  cron.schedule('35 10 * * 1-5', async () => {
+  tradingDayCron('35 10 * * 1-5', async () => {
     try {
       log('[Scheduler] Running Bear Put spread scan...');
       const { runBearPutScan } = await import('./lib/bear-put-scanner.js');
@@ -615,7 +628,7 @@ export function startScheduler(): void {
   // Checks 50% profit-take, 100% stop-loss, and 21 DTE time exit rules.
   // Also purges stale SUBMITTED orders that were never filled after 48h.
   // Also manages Bear Put positions (75% profit target, 50% stop loss, 3 DTE backstop).
-  cron.schedule('0,30 10-15 * * 1-5', async () => {
+  tradingDayCron('0,30 10-15 * * 1-5', async () => {
     try {
       const { manageCreditSpreadPositions, purgeStaleCreditSpreadOrders } = await import('./lib/credit-spread-scanner.js');
       await manageCreditSpreadPositions();
@@ -629,7 +642,7 @@ export function startScheduler(): void {
   log('Credit spread management: every 30 min, Mon-Fri 10 AM-3:30 PM ET');
 
   // Option position reconciler — buys back IB short options with no open paper_trade.
-  cron.schedule('*/15 10-15 * * 1-5', async () => {
+  tradingDayCron('*/15 10-15 * * 1-5', async () => {
     try {
       const { reconcileOptionPositions } = await import('./lib/option-position-reconciler.js');
       await reconcileOptionPositions();
@@ -643,7 +656,7 @@ export function startScheduler(): void {
   // Runs frequently to catch ORB retest windows (retests last only 5-10 min).
   // Internal guards in runOptionScalpScan() enforce the 9:45–1:30 PM window and
   // skip the scan when ORB hasn't formed yet or daily cap is reached.
-  cron.schedule('*/5 9-13 * * 1-5', async () => {
+  tradingDayCron('*/5 9-13 * * 1-5', async () => {
     try {
       const { runOptionScalpScan } = await import('./lib/options-scalp.js');
       await runOptionScalpScan();
@@ -656,7 +669,7 @@ export function startScheduler(): void {
   // Options Scalp position management + VWAP retest scan — every 15 min during market hours.
   // Management: checks profit target (100%) and stop loss (50%).
   // VWAP retest: scans 24 liquid tickers for VWAP reclaim/breakdown + retest → ATM call/put.
-  cron.schedule('*/15 10-15 * * 1-5', async () => {
+  tradingDayCron('*/15 10-15 * * 1-5', async () => {
     try {
       const { manageScalpPositions, runVwapRetestScalpScan } = await import('./lib/options-scalp.js');
       await manageScalpPositions();
@@ -670,7 +683,7 @@ export function startScheduler(): void {
   // SPY Basketball scan — every 5 min, 10 AM–3 PM ET.
   // Watches $5 SPY levels (= 50 SPX points) for fresh zone entry → 0DTE ATM call/put.
   // Only fires when SPY is within 5% of its 52-week high (strategy requires ATH context).
-  cron.schedule('*/5 10-14 * * 1-5', async () => {
+  tradingDayCron('*/5 10-14 * * 1-5', async () => {
     try {
       const { runBasketballScan } = await import('./lib/spy-basketball.js');
       await runBasketballScan();
@@ -692,8 +705,8 @@ export function startScheduler(): void {
       console.error('[Scheduler] Basketball EOD close error:', err instanceof Error ? err.message : err);
     }
   };
-  cron.schedule('30 15 * * 1-5', async () => { if (!isEarlyCloseDay()) await runBasketballEodClose(); }, { timezone: 'America/New_York' });
-  cron.schedule('30 12 * * 1-5', async () => { if (isEarlyCloseDay()) await runBasketballEodClose(); }, { timezone: 'America/New_York' });
+  tradingDayCron('30 15 * * 1-5', async () => { if (!isEarlyCloseDay()) await runBasketballEodClose(); }, { timezone: 'America/New_York' });
+  tradingDayCron('30 12 * * 1-5', async () => { if (isEarlyCloseDay()) await runBasketballEodClose(); }, { timezone: 'America/New_York' });
   log('SPY Basketball 0DTE close: 3:30 PM ET (12:30 PM on early-close days)');
 
   // Options Scalp EOD close — 3:45 PM ET.
@@ -707,8 +720,8 @@ export function startScheduler(): void {
       console.error('[Scheduler] Options scalp EOD close error:', err instanceof Error ? err.message : err);
     }
   };
-  cron.schedule('45 15 * * 1-5', async () => { if (!isEarlyCloseDay()) await runScalpEodClose(); }, { timezone: 'America/New_York' });
-  cron.schedule('45 12 * * 1-5', async () => { if (isEarlyCloseDay()) await runScalpEodClose(); }, { timezone: 'America/New_York' });
+  tradingDayCron('45 15 * * 1-5', async () => { if (!isEarlyCloseDay()) await runScalpEodClose(); }, { timezone: 'America/New_York' });
+  tradingDayCron('45 12 * * 1-5', async () => { if (isEarlyCloseDay()) await runScalpEodClose(); }, { timezone: 'America/New_York' });
   log('Options scalp EOD close: 3:45 PM ET (12:45 PM on early-close days)');
 
   // LEAP position management — every Monday 11:30 AM ET.
@@ -737,7 +750,7 @@ export function startScheduler(): void {
   log('Compounder health check: every Friday 3:30 PM ET');
 
   // Dead man's switch — alerts if no successful cycle in 2+ hours during market hours
-  cron.schedule('*/30 * * * 1-5', async () => {
+  tradingDayCron('*/30 * * * 1-5', async () => {
     try {
       const nowET = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
       const etHour = nowET.getHours();
@@ -2291,9 +2304,9 @@ async function runTranscriptIngest(scriptPath: string): Promise<void> {
 function isMarketHoursET(): boolean {
   const et = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
   const day = et.getDay();
-  if (day === 0 || day === 6) return false;
+  if (day === 0 || day === 6 || isMarketHoliday()) return false;
   const mins = et.getHours() * 60 + et.getMinutes();
-  return mins >= 9 * 60 + 30 && mins <= 16 * 60;
+  return mins >= 9 * 60 + 30 && mins <= getMarketCloseMinutesET();
 }
 
 function isPastMarketCloseET(): boolean {
@@ -3912,7 +3925,7 @@ function scanResultToEval(result: string): { status: ScanEvaluationStatus; reaso
   if (result === 'skipped:inside_orb')          return { status: 'watching',  reason: 'ORB — waiting for breakout' };
   if (result === 'skipped:outside-market-hours')return { status: 'watching',  reason: 'Outside market hours' };
   if (result === 'skipped:news_blackout')       return { status: 'watching',  reason: 'High-impact US release — waiting it out' };
-  if (result === 'skipped:late_day_entry')      return { status: 'blocked',   reason: 'Too late — no new day trades after 3:30 PM' };
+  if (result === 'skipped:late_day_entry')      return { status: 'blocked',   reason: 'Too late — no new day trades in the last 30 min of the session' };
   if (result.startsWith('skipped:rr_'))         return { status: 'watching',  reason: 'R/R too low at current price' };
   if (result === 'skipped:no_long_to_sell')     return { status: 'blocked',   reason: 'No position to close' };
   if (result === 'skipped:duplicate')           return { status: 'blocked',   reason: 'Already trading this ticker' };
@@ -3952,7 +3965,7 @@ async function executeScannerTrade(
   // handles first-candle setups; scanner trades shouldn't race it.
   if (!isMarketHoursET() || getETMinutes() < 9 * 60 + 35) return 'skipped:outside-market-hours';
 
-  if (mode === 'DAY_TRADE' && getETMinutes() >= DAY_TRADE_ENTRY_CUTOFF_MIN) {
+  if (mode === 'DAY_TRADE' && getETMinutes() >= dayTradeEntryCutoffMin()) {
     log(`${ticker}: DAY_TRADE skipped — after 3:30 PM ET entry cutoff (EOD sweep force-closes at 3:55)`);
     return 'skipped:late_day_entry';
   }
@@ -5282,7 +5295,7 @@ async function executeExternalStrategySignal(
   };
 
   if ((signal.mode === 'DAY_TRADE' || signal.mode === 'DAY_PENNY') && !skipConfirmationGates
-      && getETMinutes() >= DAY_TRADE_ENTRY_CUTOFF_MIN) {
+      && getETMinutes() >= dayTradeEntryCutoffMin()) {
     return skipExternalSignal('After 3:30 PM ET day-trade entry cutoff — EOD sweep force-closes at 3:55', 'late_day_entry');
   }
 
