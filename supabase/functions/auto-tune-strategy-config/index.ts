@@ -513,9 +513,10 @@ Deno.serve(async (req) => {
 
     const { data: optionsTradesData } = await supabase
       .from('paper_trades')
-      .select('id, pnl, pnl_percent, close_reason, option_strike, option_premium, option_iv_rank, option_delta, opened_at, closed_at')
+      .select('id, pnl, ib_pnl, pnl_percent, close_reason, option_strike, option_premium, option_iv_rank, option_delta, opened_at, closed_at')
       .in('mode', ['OPTIONS_PUT', 'OPTIONS_CALL'])
       .in('status', ['CLOSED'])
+      .or('close_reason.is.null,close_reason.neq.orphan_option_closed')
       .not('closed_at', 'is', null)
       .gte('closed_at', since.toISOString())
       .order('closed_at', { ascending: false })
@@ -524,6 +525,7 @@ Deno.serve(async (req) => {
     const optsTrades = (optionsTradesData ?? []) as Array<{
       id: string;
       pnl: number | null;
+      ib_pnl: number | null;
       pnl_percent: number | null;
       close_reason: string | null;
       option_strike: number | null;
@@ -536,7 +538,7 @@ Deno.serve(async (req) => {
 
     // Always add options stats to categoryStats for audit visibility
     if (optsTrades.length > 0) {
-      const optsPnlsAll = optsTrades.map(t => t.pnl ?? 0);
+      const optsPnlsAll = optsTrades.map(t => t.ib_pnl ?? t.pnl ?? 0);
       const optsWinsAll = optsPnlsAll.filter(p => p > 0);
       const optsLossesAll = optsPnlsAll.filter(p => p < 0);
       const optsReturnsAll = optsTrades.map(t => t.pnl_percent ?? 0);
@@ -553,7 +555,7 @@ Deno.serve(async (req) => {
     }
 
     if (optsTrades.length >= MIN_SAMPLE) {
-      const optsPnls = optsTrades.map(t => t.pnl ?? 0);
+      const optsPnls = optsTrades.map(t => t.ib_pnl ?? t.pnl ?? 0);
       const optsWins = optsPnls.filter(p => p > 0);
       const optsLosses = optsPnls.filter(p => p < 0);
       const optsWinRate = optsTrades.length > 0 ? optsWins.length / optsTrades.length : 0;

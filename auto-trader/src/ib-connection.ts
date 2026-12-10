@@ -89,6 +89,11 @@ export interface PositionData {
   position: number;
   avgCost: number;
   conId: number;
+  /** Options only. */
+  right?: 'P' | 'C';
+  strike?: number;
+  /** Options only, YYYYMMDD. */
+  expiry?: string;
 }
 
 export interface OpenOrderData {
@@ -118,6 +123,8 @@ export interface OptionsOrderParams {
   conId?: number;
   /** Override TIF. Default: DAY for same-day (0DTE) expiry, GTC otherwise. */
   tif?: 'DAY' | 'GTC';
+  /** Lets the caller stamp paper_trades.ib_close_order_id before the fill can arrive. */
+  preAllocatedOrderId?: number;
 }
 
 export interface OptionsOrderResult {
@@ -1026,6 +1033,11 @@ export class IBConnection {
           position: pos,
           avgCost,
           conId: contract.conId ?? 0,
+          ...(contract.secType === 'OPT' ? {
+            right: String(contract.right ?? '').startsWith('P') ? 'P' as const : 'C' as const,
+            strike: contract.strike,
+            expiry: contract.lastTradeDateOrContractMonth,
+          } : {}),
         });
       };
 
@@ -1135,7 +1147,7 @@ export class IBConnection {
             ...(params.tradingClass ? { tradingClass: params.tradingClass } : {}),
           };
 
-      const orderId = this.getNextOrderId();
+      const orderId = params.preAllocatedOrderId ?? this.getNextOrderId();
 
       const orderAction = params.action === 'BUY' ? OrderAction.BUY : OrderAction.SELL;
 

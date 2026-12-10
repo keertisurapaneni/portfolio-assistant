@@ -614,7 +614,7 @@ export function startScheduler(): void {
   // Checks 50% profit-take, 100% stop-loss, and 21 DTE time exit rules.
   // Also purges stale SUBMITTED orders that were never filled after 48h.
   // Also manages Bear Put positions (75% profit target, 50% stop loss, 3 DTE backstop).
-  cron.schedule('0,30 10-16 * * 1-5', async () => {
+  cron.schedule('0,30 10-15 * * 1-5', async () => {
     try {
       const { manageCreditSpreadPositions, purgeStaleCreditSpreadOrders } = await import('./lib/credit-spread-scanner.js');
       await manageCreditSpreadPositions();
@@ -625,7 +625,18 @@ export function startScheduler(): void {
       console.error('[Scheduler] Credit spread manager error:', err instanceof Error ? err.message : err);
     }
   }, { timezone: 'America/New_York' });
-  log('Credit spread management: every 30 min, Mon-Fri 10-4 PM ET');
+  log('Credit spread management: every 30 min, Mon-Fri 10 AM-3:30 PM ET');
+
+  // Option position reconciler — buys back IB short options with no open paper_trade.
+  cron.schedule('*/15 10-15 * * 1-5', async () => {
+    try {
+      const { reconcileOptionPositions } = await import('./lib/option-position-reconciler.js');
+      await reconcileOptionPositions();
+    } catch (err) {
+      console.error('[Scheduler] Option reconciler error:', err instanceof Error ? err.message : err);
+    }
+  }, { timezone: 'America/New_York' });
+  log('Option position reconciler: every 15 min, Mon-Fri 10 AM-3:45 PM ET');
 
   // Options Scalp scan — every 5 min from 9:45 AM to 1:30 PM ET.
   // Runs frequently to catch ORB retest windows (retests last only 5-10 min).
@@ -645,6 +656,8 @@ export function startScheduler(): void {
   // Management: checks profit target (100%) and stop loss (50%).
   // VWAP retest: scans 24 liquid tickers for VWAP reclaim/breakdown + retest → ATM call/put.
   cron.schedule('*/15 10-15 * * 1-5', async () => {
+    // The 3:30 basketball close and 3:45 EOD sweep own open scalps from here on.
+    if (getETMinutes() >= 15 * 60 + 25) return;
     try {
       const { manageScalpPositions, runVwapRetestScalpScan } = await import('./lib/options-scalp.js');
       await manageScalpPositions();
@@ -653,7 +666,7 @@ export function startScheduler(): void {
       console.error('[Scheduler] Options scalp error:', err instanceof Error ? err.message : err);
     }
   }, { timezone: 'America/New_York' });
-  log('Options scalp management + VWAP retest scan: every 15 min, 10 AM–3 PM ET');
+  log('Options scalp management + VWAP retest scan: every 15 min, 10 AM–3:15 PM ET');
 
   // SPY Basketball scan — every 5 min, 10 AM–3 PM ET.
   // Watches $5 SPY levels (= 50 SPX points) for fresh zone entry → 0DTE ATM call/put.
@@ -2070,10 +2083,56 @@ export async function triggerManualRun(): Promise<string> {
   }
 }
 
+/** Max new wheel puts per calendar day, across scheduled and manual scans. */
+const OPTIONS_MAX_NEW_PER_DAY = 3;
+const OPTIONS_MONTHLY_LOSS_CAP_PCT = 0.05;
+
+function getOptionsCapitalBudget(config: AutoTraderConfig): number {
+  return (config.maxTotalAllocation != null && config.maxTotalAllocation >= 1000)
+    ? config.maxTotalAllocation
+    : config.portfolioValue * 0.5;
+}
+
+/** Puts opened since midnight ET (any active status — PENDING counts so slow IB confirms don't double-queue). */
+async function countOptionsPutsOpenedToday(): Promise<number> {
+  const nowET = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
+  const todayStart = new Date(nowET.getFullYear(), nowET.getMonth(), nowET.getDate()).toISOString();
+  const { data } = await getSupabase()
+    .from('paper_trades')
+    .select('id')
+    .eq('mode', 'OPTIONS_PUT')
+    .gte('created_at', todayStart)
+    .in('status', [...ACTIVE_STATUSES]);
+  return (data ?? []).length;
+}
+
+/** Month-to-date options P&L (booked + assigned shares) vs the loss cap; new entries pause below the cap. */
+async function getOptionsMonthlyLoss(optionsCapitalBudget: number): Promise<{ monthlyPnl: number; monthlyLossCap: number }> {
+  const nowET = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
+  const monthStart = new Date(nowET.getFullYear(), nowET.getMonth(), 1).toISOString();
+  const { data: monthlyPnlRows } = await getSupabase()
+    .from('paper_trades')
+    .select('pnl, ib_pnl')
+    .in('mode', ['OPTIONS_PUT', 'OPTIONS_CALL'])
+    .or('ib_order_id.not.is.null,ib_close_order_id.not.is.null')   // only real IB fills — exclude paper-only/phantom
+    .gte('closed_at', monthStart);
+  // IB's realized P&L is the source of truth; formula pnl is the fallback.
+  const bookedPnl = (monthlyPnlRows ?? []).reduce(
+    (s: number, r: { pnl: number | null; ib_pnl: number | null }) => s + (r.ib_pnl ?? r.pnl ?? 0), 0);
+  // Assigned puts book $0 — the loss lives in the shares, so count it here.
+  const { getWheelShareLots, getWheelSharesUnrealized } = await import('./lib/wheel-policy.js');
+  const sharesUnrealized = await getWheelShareLots().then(getWheelSharesUnrealized).catch(() => null);
+  const monthlyPnl = bookedPnl + (sharesUnrealized ?? 0);
+  const monthlyLossCap = -(optionsCapitalBudget * OPTIONS_MONTHLY_LOSS_CAP_PCT);
+  const usd = (v: number) => `${v < 0 ? '-' : ''}$${Math.abs(v).toFixed(0)}`;
+  log(`Options loss breaker: booked ${usd(bookedPnl)} + assigned shares ${sharesUnrealized == null ? 'n/a' : usd(sharesUnrealized)} vs cap ${usd(monthlyLossCap)}`);
+  return { monthlyPnl, monthlyLossCap };
+}
+
 /**
  * Trigger just the options scan — lighter than a full scheduler cycle.
  * Called by the Options Wheel UI "refresh" button.
- * Runs outside market hours too so the user can test / verify the scan anytime.
+ * Scans anytime so the user can verify it; only places orders inside the scheduled scan's gates.
  */
 export async function triggerOptionsScan(): Promise<{ ok: boolean; opportunities: number; skipped: number; message: string }> {
   try {
@@ -2082,14 +2141,23 @@ export async function triggerOptionsScan(): Promise<{ ok: boolean; opportunities
     if (!owEnabled) {
       return { ok: false, opportunities: 0, skipped: 0, message: 'Options Wheel module disabled' };
     }
-    const optionsCapitalBudget = config.maxTotalAllocation ?? 550_000;
+    const optionsCapitalBudget = getOptionsCapitalBudget(config);
     const scanResult = await runOptionsScan(optionsCapitalBudget);
 
+    // Same entry gates as the scheduled scan; outside them the scan is display-only.
+    let tradeNote = '';
     const optsCfg = await getOptionsAutoTradeConfig();
-    if (optsCfg.enabled) {
-      const { maxContracts } = optsCfg;
-      for (const opp of scanResult.opportunities.slice(0, maxContracts)) {
-        await autoTradeOption(opp);
+    if (optsCfg.enabled && scanResult.opportunities.length > 0) {
+      const etMin = getETMinutes();
+      const slotsRemaining = OPTIONS_MAX_NEW_PER_DAY - await countOptionsPutsOpenedToday();
+      const { monthlyPnl, monthlyLossCap } = await getOptionsMonthlyLoss(optionsCapitalBudget);
+      if (etMin < 10 * 60 || etMin >= 15 * 60 + 30 || !isMarketHoursET()) tradeNote = ' — no orders (outside 10 AM–3:30 PM ET)';
+      else if (slotsRemaining <= 0) tradeNote = ` — no orders (daily cap of ${OPTIONS_MAX_NEW_PER_DAY} reached)`;
+      else if (monthlyPnl < monthlyLossCap) tradeNote = ' — no orders (monthly loss breaker)';
+      else {
+        for (const opp of scanResult.opportunities.slice(0, Math.min(optsCfg.maxContracts, slotsRemaining))) {
+          await autoTradeOption(opp);
+        }
       }
     }
 
@@ -2097,7 +2165,7 @@ export async function triggerOptionsScan(): Promise<{ ok: boolean; opportunities
       ok: true,
       opportunities: scanResult.opportunities.length,
       skipped: scanResult.skipped.length,
-      message: `Scan complete — ${scanResult.opportunities.length} qualified, ${scanResult.skipped.length} skipped`,
+      message: `Scan complete — ${scanResult.opportunities.length} qualified, ${scanResult.skipped.length} skipped${tradeNote}`,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'unknown error';
@@ -9095,8 +9163,6 @@ Check the Options Wheel → Open tab to review the covered call position.`,
     // Daily new-position cap: max OPTIONS_MAX_NEW_PER_DAY new puts per calendar day.
     // Prevents over-deploying capital on a single down-day even across multiple scan windows.
     // Existing positions continue to be managed regardless of this cap.
-    const OPTIONS_MAX_NEW_PER_DAY = 3;
-
     const nowET = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
     const etHour = nowET.getHours();
     const etMin  = nowET.getMinutes();
@@ -9113,46 +9179,13 @@ Check the Options Wheel → Open tab to review the covered call position.`,
 
     if (shouldScan) {
       try {
-        const sb = getSupabase();
-        const optionsCapitalBudget = (config.maxTotalAllocation != null && config.maxTotalAllocation >= 1000)
-          ? config.maxTotalAllocation
-          : config.portfolioValue * 0.5;
-
-        // ── Daily new-position cap ────────────────────────────────────────────
-        // Count puts opened since midnight ET today (any status — even PENDING counts
-        // to prevent queuing duplicates if IB is slow to confirm).
-        const todayStart = new Date(nowET.getFullYear(), nowET.getMonth(), nowET.getDate()).toISOString();
-        const { data: openedToday } = await sb
-          .from('paper_trades')
-          .select('id')
-          .eq('mode', 'OPTIONS_PUT')
-          .gte('created_at', todayStart)
-          .in('status', [...ACTIVE_STATUSES]);
-        const newPositionsToday = (openedToday ?? []).length;
+        const optionsCapitalBudget = getOptionsCapitalBudget(config);
+        const newPositionsToday = await countOptionsPutsOpenedToday();
 
         if (newPositionsToday >= OPTIONS_MAX_NEW_PER_DAY) {
           log(`Options scan: daily cap reached (${newPositionsToday}/${OPTIONS_MAX_NEW_PER_DAY} new puts today) — skipping new entries`);
         } else {
-          // ── Monthly loss circuit-breaker ──────────────────────────────────
-          // If options P&L for the current calendar month is below -5% of the options budget,
-          // pause all new positions until the next month.
-          const MONTHLY_LOSS_CAP_PCT = 0.05;
-          const monthStart = new Date(nowET.getFullYear(), nowET.getMonth(), 1).toISOString();
-          const { data: monthlyPnlRows } = await sb
-            .from('paper_trades')
-            .select('pnl')
-            .in('mode', ['OPTIONS_PUT', 'OPTIONS_CALL'])
-            .not('pnl', 'is', null)
-            .or('ib_order_id.not.is.null,ib_close_order_id.not.is.null')   // only real IB fills — exclude paper-only/phantom
-            .gte('closed_at', monthStart);
-          const bookedPnl = (monthlyPnlRows ?? []).reduce((s: number, r: { pnl: number | null }) => s + (r.pnl ?? 0), 0);
-          // Assigned puts book $0 — the loss lives in the shares, so count it here.
-          const { getWheelShareLots, getWheelSharesUnrealized } = await import('./lib/wheel-policy.js');
-          const sharesUnrealized = await getWheelShareLots().then(getWheelSharesUnrealized).catch(() => null);
-          const monthlyPnl = bookedPnl + (sharesUnrealized ?? 0);
-          const monthlyLossCap = -(optionsCapitalBudget * MONTHLY_LOSS_CAP_PCT);
-          const usd = (v: number) => `${v < 0 ? '-' : ''}$${Math.abs(v).toFixed(0)}`;
-          log(`Options loss breaker: booked ${usd(bookedPnl)} + assigned shares ${sharesUnrealized == null ? 'n/a' : usd(sharesUnrealized)} vs cap ${usd(monthlyLossCap)}`);
+          const { monthlyPnl, monthlyLossCap } = await getOptionsMonthlyLoss(optionsCapitalBudget);
 
           if (monthlyPnl < monthlyLossCap) {
             log(`⚠️  Options: monthly loss circuit-breaker triggered — P&L $${monthlyPnl.toFixed(0)} below cap $${monthlyLossCap.toFixed(0)}. No new positions until next month.`);

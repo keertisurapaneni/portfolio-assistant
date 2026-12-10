@@ -38,7 +38,9 @@ watcher read that table, and the weekly screener auto-promotes into it.
 - Recorded as a CLOSED `OPTIONS_PUT` row (`close_reason = 'wheel_shares_sold'`, `fill_price` =
   basis, `close_price` = sale) stamped with the pre-allocated sell order id **before** the order
   goes out, so the `ib_fills` trigger writes `ib_pnl` instead of creating a ghost. If the order
-  errors and IB still holds the shares, the row is marked CANCELLED and the exit retries in 1h.
+  times out, the stamped row stays so a late fill can attach to it (Dec 10). The next run marks
+  it CANCELLED only when IB shows no working order, no fill in `ib_fills`, and still holds every
+  share; the exit then retries.
 
 ## Applied to current holdings (Dec 8)
 

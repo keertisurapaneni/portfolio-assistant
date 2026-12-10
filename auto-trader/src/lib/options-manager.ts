@@ -28,6 +28,9 @@ import {
 } from '../ib-connection.js';
 import {
   getWheelShareLots, isWheelQualityTicker, WHEEL_UNDERWATER_PCT, WHEEL_REPAIR_CALL_DELTA,
+  etDaysUntil, canSettleExpiry, isPendingBtcStale, ibHoldingsFor, coveredCallCapacity,
+  isPutAssignmentConfirmed, settleShortOption, calledAwayPnl, settledPutPremium,
+  shouldCloseWinnerAt21, isOrderTimeoutError, type IbTickerHoldings,
 } from './wheel-policy.js';
 
 /** scanner_reason for synthetic BUY share lots created on put assignment */
@@ -36,12 +39,6 @@ export const WHEEL_ASSIGNED_SHARES_REASON = 'wheel_assigned_shares';
 export const WHEEL_ASSIGNMENT_CC_REASON = 'wheel_assignment_covered_call';
 
 import type { AutoTradeEventType } from '../../../shared/auto-trade-events.js';
-
-/** Returns true only after 4:15 PM ET — when equity options have truly expired. */
-function isPastOptionsExpiryET(): boolean {
-  const et = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
-  return et.getHours() * 60 + et.getMinutes() >= 16 * 60 + 15;
-}
 
 function persistEvent(ticker: string, eventType: AutoTradeEventType, message: string, extra?: Record<string, unknown>): void {
   createAutoTradeEvent({ ticker, event_type: eventType, message, ...extra })
@@ -85,6 +82,7 @@ interface PositionRow {
   ib_close_order_id?: string | null;
   roll_count: number;
   rolled_from_id: string | null;
+  metadata?: Record<string, unknown> | null;
 }
 
 // ── Roll Constants (from rolling-options video strategy) ──
@@ -212,20 +210,22 @@ async function evaluateAndRollPut(
       });
       ibOrderId = r.orderId;
     } catch (err) {
-      console.warn(`[Roll] IB order failed for ${pos.ticker} — paper-recording roll: ${err}`);
+      console.warn(`[Roll] IB order failed for ${pos.ticker} — new leg not opened: ${err}`);
     }
   }
 
+  // The old leg is already bought back. A failed new leg is recorded CANCELLED — a FILLED row
+  // with no IB order would be managed (and bought back) as if we were short the put.
   await sb.from('paper_trades').insert({
     ticker: pos.ticker,
     mode: 'OPTIONS_PUT',
     signal: 'SELL',
     entry_price: stockPrice,
-    fill_price: ibOrderId ? null : stockPrice,
+    fill_price: null,
     quantity: 1,
     position_size: newStrike * 100 * contracts,
-    status: ibOrderId ? 'SUBMITTED' : 'FILLED',
-    filled_at: ibOrderId ? null : new Date().toISOString(),
+    status: ibOrderId ? 'SUBMITTED' : 'CANCELLED',
+    ...(ibOrderId ? {} : { close_reason: 'roll_new_leg_failed', closed_at: new Date().toISOString() }),
     opened_at: new Date().toISOString(),
     option_strike: newStrike,
     option_expiry: newExpiryISO,
@@ -246,20 +246,160 @@ async function evaluateAndRollPut(
   const creditTag = isCredit
     ? `+$${(netCredit * 100).toFixed(0)} credit`
     : `-$${(Math.abs(netCredit) * 100).toFixed(0)} debit`;
-  const ibTag = ibOrderId ? ` IB#${ibOrderId}` : ' (paper)';
+
+  // rolled stays true: the old leg is closed, so callers must not buy it back again.
+  if (!ibOrderId) {
+    persistEvent(pos.ticker, 'error',
+      `${pos.ticker} roll: bought back $${pos.option_strike}P but the new $${newStrike}P ${newExpiryISO} order failed — no put open on ${pos.ticker} now`,
+      { action: 'failed', source: 'options', metadata: { reason: 'roll_new_leg_failed', oldStrike: pos.option_strike, newStrike, newExpiry: newExpiryISO } },
+    );
+    return {
+      rolled: true,
+      reason: 'new_leg_failed',
+      logLine: `${pos.ticker}: closed $${pos.option_strike}P for the roll but the new $${newStrike}P ${newExpiryISO} order failed — position flat`,
+    };
+  }
 
   return {
     rolled: true,
     reason: isCredit ? 'credit_roll' : 'debit_roll',
-    logLine: `${pos.ticker}: rolled $${pos.option_strike}→$${newStrike}P ${newExpiryISO} (${creditTag}, ${annualizedRollReturn.toFixed(1)}% ann.)${ibTag}`,
+    logLine: `${pos.ticker}: rolled $${pos.option_strike}→$${newStrike}P ${newExpiryISO} (${creditTag}, ${annualizedRollReturn.toFixed(1)}% ann.) IB#${ibOrderId}`,
   };
 }
 
 // ── Helpers ──────────────────────────────────────────────
 
+/** ET calendar days to expiry: 0 on expiry day (a UTC diff hit 0 at 7 PM ET the evening before). */
 function daysUntil(dateStr: string): number {
-  const d = new Date(dateStr);
-  return Math.ceil((d.getTime() - Date.now()) / (1000 * 60 * 60 * 24));
+  return etDaysUntil(dateStr);
+}
+
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
+/** IB holdings for one ticker; null when IB is down or returned no positions. */
+async function readIbHoldings(ticker: string): Promise<IbTickerHoldings | null> {
+  if (!isConnected()) return null;
+  return ibHoldingsFor(await requestPositions().catch(() => []), ticker);
+}
+
+/** Contracts of short puts we hold open on the ticker (IB-backed rows only). */
+async function trackedShortPutContracts(ticker: string): Promise<number> {
+  const { data } = await getSupabase()
+    .from('paper_trades')
+    .select('option_contracts')
+    .eq('ticker', ticker)
+    .eq('mode', 'OPTIONS_PUT')
+    .eq('signal', 'SELL')
+    .in('status', ['FILLED', 'PARTIAL'])
+    .not('ib_order_id', 'is', null);
+  return (data ?? []).reduce((s: number, r: { option_contracts: number | null }) => s + Math.max(1, r.option_contracts ?? 1), 0);
+}
+
+function metaOf(pos: { metadata?: Record<string, unknown> | null }): Record<string, unknown> {
+  return pos.metadata && typeof pos.metadata === 'object' ? pos.metadata : {};
+}
+
+function positiveNumber(v: unknown): number | null {
+  const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v) : NaN;
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * Cancel a pending GTC buy-to-close and clear the stamp once IB confirms it's gone.
+ * Returns true only when the row is free for a fresh close order: the order isn't open,
+ * has no fills, and IB still shows the short option (otherwise the BTC filled and the
+ * trigger will close the row — a second BTC would leave us long).
+ */
+async function clearPendingBtc(pos: PositionRow, right: 'P' | 'C', reason: 'stale' | 'stop_loss'): Promise<boolean> {
+  const sb = getSupabase();
+  const orderId = Number(pos.ib_close_order_id);
+  const tag = `${pos.ticker} $${pos.option_strike}${right}`;
+  const contracts = Math.max(1, pos.option_contracts ?? 1);
+  const hasFills = async () => {
+    const { data } = await sb.from('ib_fills').select('order_id').eq('order_id', orderId).limit(1);
+    return !!data?.length;
+  };
+
+  if (Number.isFinite(orderId)) {
+    if (await hasFills()) {
+      console.log(`[Options Manager] ${tag}: BTC #${orderId} has fills — waiting for the trigger to close the row`);
+      return false;
+    }
+    try {
+      cancelOrder(orderId);
+    } catch (err) {
+      console.warn(`[Options Manager] ${tag}: cancel of BTC #${orderId} failed: ${err instanceof Error ? err.message : err}`);
+      return false;
+    }
+    await sleep(3_000);
+    let openIds: Set<number>;
+    try {
+      openIds = new Set((await requestOpenOrders()).map(o => o.orderId));
+    } catch {
+      return false;
+    }
+    if (openIds.has(orderId)) {
+      console.log(`[Options Manager] ${tag}: cancel of BTC #${orderId} not confirmed yet — retrying next cycle`);
+      return false;
+    }
+    if (await hasFills()) return false;
+  }
+  const holdings = await readIbHoldings(pos.ticker);
+  if (!holdings || holdings.shortOptContracts < contracts) {
+    console.log(`[Options Manager] ${tag}: IB no longer shows ${contracts} short contract(s) — BTC #${pos.ib_close_order_id} likely filled, waiting for the trigger`);
+    return false;
+  }
+
+  const metadata = { ...metaOf(pos) };
+  delete metadata.btc_placed_at;
+  await sb.from('paper_trades')
+    .update({ ib_close_order_id: null, metadata })
+    .eq('id', pos.id)
+    .in('status', ['FILLED', 'PARTIAL']);
+  pos.ib_close_order_id = null;
+  pos.metadata = metadata;
+  persistEvent(pos.ticker, 'warning',
+    reason === 'stop_loss'
+      ? `${tag} stop-loss fired while buy-to-close #${orderId} was pending — cancelled it to place the stop close`
+      : `${tag} buy-to-close #${orderId} unfilled for >30 min — cancelled; position re-evaluated from a fresh quote`,
+    { action: 'cancelled', source: 'options', metadata: { reason: reason === 'stop_loss' ? 'btc_replaced_by_stop' : 'btc_stale_cancelled', closeOrderId: orderId } },
+  );
+  return true;
+}
+
+/** Called-away share basis: recorded basis → IB avgCost (shares still held) → put-derived basis. Never fill_price. */
+async function resolveShareBasis(pos: PositionRow, ib: IbTickerHoldings | null): Promise<{ basis: number; source: string } | null> {
+  const recorded = positiveNumber(metaOf(pos).share_basis);
+  if (recorded) return { basis: recorded, source: 'metadata' };
+  if (ib && ib.shares > 0 && ib.avgCost > 0) return { basis: ib.avgCost, source: 'ib_avg_cost' };
+  const { data } = await getSupabase()
+    .from('paper_trades')
+    .select('option_strike, option_net_price, option_premium')
+    .eq('ticker', pos.ticker)
+    .eq('mode', 'OPTIONS_PUT')
+    .eq('close_reason', 'assigned')
+    .order('closed_at', { ascending: false })
+    .limit(1);
+  const put = (data ?? [])[0] as { option_strike: number; option_net_price: number | null; option_premium: number | null } | undefined;
+  const derived = put ? positiveNumber(put.option_net_price ?? (put.option_strike - (put.option_premium ?? 0))) : null;
+  return derived ? { basis: derived, source: 'assigned_put' } : null;
+}
+
+/** Covered-call rows opened before metadata.share_basis existed: record IB's basis while the shares are still held. */
+async function backfillShareBasis(pos: PositionRow): Promise<void> {
+  const meta = metaOf(pos);
+  if (positiveNumber(meta.share_basis)) return;
+  const ib = await readIbHoldings(pos.ticker);
+  const contracts = Math.max(1, pos.option_contracts ?? 1);
+  if (!ib || ib.shares < 100 * contracts || ib.avgCost <= 0) return;
+  const metadata = { ...meta, share_basis: ib.avgCost, share_basis_source: 'ib_avg_cost_backfill' };
+  const { error } = await getSupabase().from('paper_trades').update({ metadata }).eq('id', pos.id);
+  if (error) {
+    console.warn(`[Options Manager] ${pos.ticker}: share_basis backfill failed: ${error.message}`);
+    return;
+  }
+  pos.metadata = metadata;
+  console.log(`[Options Manager] ${pos.ticker} $${pos.option_strike}C: recorded share basis $${ib.avgCost.toFixed(2)} from IB avgCost`);
 }
 
 async function getCurrentPremium(
@@ -392,9 +532,11 @@ async function stampPendingBtcOrder(
     }
   }
   const sb = getSupabase();
+  const { data: row } = await sb.from('paper_trades').select('metadata').eq('id', tradeId).single();
+  const metadata = { ...metaOf((row ?? {}) as { metadata?: Record<string, unknown> | null }), btc_placed_at: new Date().toISOString() };
   await sb
     .from('paper_trades')
-    .update({ ib_close_order_id: orderId.toString() })
+    .update({ ib_close_order_id: orderId.toString(), metadata })
     .eq('id', tradeId);
   persistEvent(
     ticker,
@@ -523,27 +665,42 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
 
   const { data, error } = await sb
     .from('paper_trades')
-    .select('id, ticker, mode, signal, option_strike, option_expiry, option_premium, option_contracts, option_capital_req, option_assigned, fill_price, status, ib_order_id, ib_close_order_id, roll_count, rolled_from_id')
+    .select('id, ticker, mode, signal, option_strike, option_expiry, option_premium, option_contracts, option_capital_req, option_assigned, fill_price, status, ib_order_id, ib_close_order_id, roll_count, rolled_from_id, metadata')
     .in('mode', [...OPTIONS_MODES])
     .in('status', ['FILLED', 'PARTIAL']);
 
   if (error || !data) return result;
 
+  const noIbRows: string[] = [];
   for (const pos of data as PositionRow[]) {
     if (!pos.option_strike || !pos.option_expiry) continue;
+    // Covered calls are settled and managed by the call loop below; here they would fall into
+    // the generic expiry branch and book expired_worthless even when called away.
+    if (pos.mode === 'OPTIONS_CALL') continue;
+    // No IB order = no IB position. A BTC would open a long put; a settlement would book phantom P&L.
+    if (pos.mode === 'OPTIONS_PUT' && pos.ib_order_id == null) {
+      noIbRows.push(`${pos.ticker} $${pos.option_strike}P`);
+      continue;
+    }
+
+    const settleNow = canSettleExpiry(pos.option_expiry);
+    let pendingBtc = false;
 
     // GTC buy-to-close already live in IB — do NOT place another. Overwriting
     // ib_close_order_id without cancelling the prior order left orphaned GTCs
     // that filled days later (GOOGL Jul 13). Wait for the trigger to close on fill.
+    // A pending put BTC is re-evaluated below: replaced if the stop fires, cancelled when stale.
     // EXCEPTION: once the option is past expiry, a lingering unfilled BTC stamp must not
     // block settlement (NOW $126P / VRTX sat FILLED for weeks after expiry, Nov 2026). If the
     // order actually has fills, wait for the trigger; otherwise cancel (best-effort), clear
     // the stamp and fall through to the expiry check below.
-    if (pos.ib_close_order_id) {
-      if (daysUntil(pos.option_expiry) > 0) {
+    if (pos.ib_close_order_id && !settleNow) {
+      if (pos.mode !== 'OPTIONS_PUT') {
         console.log(`[Options Manager] ${pos.ticker} $${pos.option_strike}: skipping — GTC BTC #${pos.ib_close_order_id} already pending`);
         continue;
       }
+      pendingBtc = true;
+    } else if (pos.ib_close_order_id) {
       const staleId = Number(pos.ib_close_order_id);
       const { data: staleFills } = await sb.from('ib_fills').select('order_id').eq('order_id', staleId).limit(1);
       if (staleFills?.length) {
@@ -566,12 +723,9 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
     const premiumCollected = pos.option_premium ?? 0;
     const contracts = Math.max(1, pos.option_contracts ?? 1);
 
-    // ── Check 1: Expired (past expiry date) ──
-    if (dte <= 0) {
-      // OPTIONS_SCALP positions on expiry day must NOT be closed here during market hours.
-      // Wait until after 4:15 PM ET so the option can gain full value intraday.
-      if (pos.mode === 'OPTIONS_SCALP' && !isPastOptionsExpiryET()) continue;
-
+    // ── Check 1: Expired — from 16:15 ET on expiry day. Before that, expiry-day positions
+    // are still live (scalps can gain value, short puts get the ≤3 DTE close below).
+    if (settleNow) {
       let expiredPnl: number;
       let expiredPct: number;
       let closeReason: string;
@@ -608,43 +762,39 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
           logMessage = `❌ ${pos.ticker} $${pos.option_strike} ${pos.signal === 'BUY' ? 'call' : 'put'} expired worthless — lost $${(premiumCollected * 100).toFixed(0)} premium`;
         }
       } else if (pos.mode === 'OPTIONS_PUT' && pos.signal === 'SELL') {
-        // Short put: must distinguish OTM (expired worthless, keep premium) from
-        // ITM (assigned — stock put to us at strike price, P&L ≠ full premium).
-        // Prefer the expiry-day CLOSE (what settlement actually used). A live quote is wrong for
-        // late settlements (days after expiry). Falls back to the live quote only when the
-        // expiry-day bar isn't final yet (the evening before / the day of expiry).
-        let priceAtExpiry: number | null = null;
+        // Short put: OTM (expired worthless, keep premium) vs ITM (assigned). The expiry-day
+        // CLOSE decides ITM — a live quote is wrong for late settlements and, on expiry day,
+        // is just the intraday price. IB share delivery confirms the assignment.
+        let expiryClose: number | null = null;
         try {
-          priceAtExpiry = await fetchExpiryDayClose(pos.ticker, String(pos.option_expiry).slice(0, 10));
-        } catch { /* fall through to live quote */ }
-        if (priceAtExpiry === null) {
-          try {
-            const eq = await finnhubFetch<{ c?: number }>(
-              `https://finnhub.io/api/v1/quote?symbol=${pos.ticker}&token=${FINNHUB_KEY}`,
-            );
-            priceAtExpiry = eq?.c ?? null;
-          } catch { /* non-fatal — fallback uses option_assigned flag */ }
+          expiryClose = await fetchExpiryDayClose(pos.ticker, String(pos.option_expiry).slice(0, 10));
+        } catch { /* settleShortOption defers without a close */ }
+        const outcome = settleShortOption({
+          right: 'P',
+          strike: pos.option_strike,
+          contracts,
+          expiryClose,
+          ib: await readIbHoldings(pos.ticker),
+          daysPastExpiry: -dte,
+        });
+
+        if (outcome === 'defer') {
+          console.log(`[Options Manager] ${pos.ticker} $${pos.option_strike}P expired — settlement deferred (expiry close ${expiryClose ?? 'n/a'}, IB assignment not confirmed yet)`);
+          continue;
         }
-
-        // ITM = stock below put strike. Fallback: if we already flagged assignment at DTE≤5
-        // and can't get a live quote, assume it stayed ITM.
-        const isItmAtExpiry = priceAtExpiry !== null
-          ? priceAtExpiry < pos.option_strike
-          : (pos.option_assigned === true);
-
-        if (isItmAtExpiry) {
-          // Actually assigned — call handleAssignment() which writes the correct P&L
-          // (premium - intrinsic loss on the shares) and emits the event internally.
+        if (outcome === 'exercised') {
+          // handleAssignment() books $0 (premium is in IB's share basis) and sells the covered call.
           await handleAssignment(pos.id);
           result.expiredPositions.push(pos.ticker);
           continue; // handleAssignment() already called recordTradeClose + persistEvent
         }
 
-        // OTM at expiry — keep full premium (this is the goal of the wheel strategy)
-        expiredPnl = premiumCollected * 100;
-        expiredPct = (premiumCollected / pos.option_strike) * 100;
+        // OTM at expiry — keep the premium IB actually paid us (fill), not the limit we sent.
+        const keptPremium = settledPutPremium(pos);
+        expiredPnl = keptPremium * 100;
+        expiredPct = (keptPremium / pos.option_strike) * 100;
         closeReason = 'expired_worthless';
-        logMessage = `✅ ${pos.ticker} $${pos.option_strike} put expired worthless (OTM) — kept $${(premiumCollected * 100).toFixed(0)} premium`;
+        logMessage = `✅ ${pos.ticker} $${pos.option_strike} put expired worthless (OTM) — kept $${(keptPremium * 100 * contracts).toFixed(0)} premium`;
       } else {
         // Other option modes (OPTIONS_WHEEL, OPTIONS_LEAP, long options with BUY signal):
         //   SELL signal = sold option (credit received) → profit if expires worthless
@@ -719,8 +869,8 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
     const profitCapturePct = Math.max(0, (1 - currentPremium / premiumCollected) * 100);
     const pnl = (premiumCollected - currentPremium) * 100 * contracts;
 
-    // Update live P&L on the trade
-    await sb.from('paper_trades').update({ pnl }).eq('id', pos.id);
+    // Live mark — only while still open (the trigger may have closed it since the select).
+    await sb.from('paper_trades').update({ pnl }).eq('id', pos.id).in('status', ['FILLED', 'PARTIAL']);
 
     // ── Check 3: Hard stop-loss — close when premium exceeds stopLossMultiplier × original ──
     // IMPORTANT: We require the stock to ALSO be below strike before triggering.
@@ -729,7 +879,21 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
     // Only close when both conditions are true: premium blew up AND the stock is under the strike.
     const stopLossMultiplierBreached = currentPremium > premiumCollected * stopLossMultiplier;
     const stockBelowStrike = stockPrice < pos.option_strike;
-    if (stopLossMultiplierBreached && stockBelowStrike) {
+    const stopFires = stopLossMultiplierBreached && stockBelowStrike;
+
+    // Pending BTC: a stop replaces it; otherwise it is left working for 30 min, then cancelled
+    // so the rules below re-run on a fresh quote (AVGO $325P sat ITM behind an unfilled $8.10
+    // BTC for weeks). Expiry day keeps the working order — no bare cancel into assignment.
+    if (pendingBtc) {
+      const stale = dte > 0 && isPendingBtcStale(metaOf(pos).btc_placed_at as string | undefined);
+      if (!stopFires && !stale) {
+        console.log(`[Options Manager] ${pos.ticker} $${pos.option_strike}: skipping — GTC BTC #${pos.ib_close_order_id} already pending`);
+        continue;
+      }
+      if (!(await clearPendingBtc(pos, 'P', stopFires ? 'stop_loss' : 'stale'))) continue;
+    }
+
+    if (stopFires) {
       const ibClose = await ibBuyToCloseOption(pos.ticker, 'P', pos.option_strike, pos.option_expiry, currentPremium, contracts);
       if (!ibClose) {
         persistEvent(pos.ticker, 'warning',
@@ -844,9 +1008,11 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
     // Only force-close if the position is deeply underwater (loss > premium collected).
     // Mildly underwater or near-breakeven positions should ride the final theta curve.
     // Winners: lock in profit. Losers within 1× premium: let theta work. Deep losers: try roll, then close.
-    if (dte <= 21 && dte > 0) {
-      const isWinner = pnl >= 0;
+    // A winner must have captured ≥25% of the premium — bear-mode puts open at ~21 DTE and
+    // would otherwise close on their first non-negative mark.
+    if (dte <= 21 && dte >= 0) {
       const premiumInDollars = premiumCollected * 100 * contracts;
+      const isWinner = shouldCloseWinnerAt21(pnl, premiumInDollars);
       const isDeepLoser = pnl < 0 && Math.abs(pnl) > premiumInDollars;
 
       if (isWinner) {
@@ -944,7 +1110,7 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
         continue;
       }
 
-      // Mild loser (loss within 1× premium collected) — let theta decay work.
+      // Mild loser (loss within 1× premium) or small winner (<25% captured) — let theta work.
       // EXCEPTION: at ≤3 DTE force-close to avoid weekend / expiry-day assignment risk.
       // Between 21 DTE and 4 DTE we intentionally ride theta; the final 3 days carry
       // asymmetric assignment risk that outweighs the remaining theta left to capture.
@@ -977,75 +1143,103 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
           extraUpdates: { option_close_pct: closeProfitPct },
         });
         result.rollAlerts.push(pos.ticker);
-        console.log(`[Options Manager] 3 DTE FORCED CLOSE (mild loser): ${pos.ticker} $${pos.option_strike}P — capped at $${closePnl.toFixed(0)} with ${dte}d left`);
+        console.log(`[Options Manager] 3 DTE FORCED CLOSE: ${pos.ticker} $${pos.option_strike}P — closed at $${closePnl.toFixed(0)} with ${dte}d left`);
         persistEvent(pos.ticker, 'warning',
-          `⚠️ ${pos.ticker} $${pos.option_strike} put force-closed at ${dte} DTE — capped loss at $${closePnl.toFixed(0)} to avoid assignment risk`,
+          `⚠️ ${pos.ticker} $${pos.option_strike} put force-closed at ${dte} DTE — ${closePnl < 0 ? `capped loss at -$${Math.abs(closePnl).toFixed(0)}` : `kept +$${closePnl.toFixed(0)}`} to avoid assignment risk`,
           { action: 'closed', source: 'options', metadata: { reason: '3dte_forced_close', dte, pnl: closePnl, ibOrderId: ibClose.orderId } }
         );
-      } else {
-        console.log(`[Options Manager] 21 DTE HOLD: ${pos.ticker} $${pos.option_strike}P — loss -$${Math.abs(pnl).toFixed(0)} within premium ($${premiumInDollars.toFixed(0)}), riding theta (${dte}d left)`);
+        // The put is closed — falling into assignment detection would sell a call against
+        // shares we never received (naked call).
+        continue;
       }
+      const pnlStr = `${pnl < 0 ? '-' : '+'}$${Math.abs(pnl).toFixed(0)}`;
+      console.log(`[Options Manager] 21 DTE HOLD: ${pos.ticker} $${pos.option_strike}P — P&L ${pnlStr} on $${premiumInDollars.toFixed(0)} premium, riding theta (${dte}d left)`);
     }
 
-    // ── Check 5: Assignment detection (stock price below strike at/near expiry) ──
-    // Real assignment happens at expiry (or early exercise). We approximate by requiring:
-    //   - stock is below strike (not just near it)
-    //   - DTE ≤ 5 (within expiry week — early exercise risk is real here)
-    //   - not already flagged as assigned (prevents repeated phantom covered call creation)
-    // A stock below strike with 20 DTE remaining is NOT an assignment — it's a roll candidate.
+    // ── Check 5: Early assignment (stock below strike in expiry week) ──
+    // Only IB share delivery counts: the shares are there and the short put has left IB.
+    // A price-only guess here once flagged the put and sold a call against shares that never
+    // arrived. A stock below strike with 20 DTE remaining is a roll candidate, not an assignment.
     if (stockPrice < pos.option_strike && dte <= 5 && !pos.option_assigned) {
+      const holdings = await readIbHoldings(pos.ticker);
+      const trackedPuts = await trackedShortPutContracts(pos.ticker);
+      if (!holdings || !isPutAssignmentConfirmed(holdings, contracts, trackedPuts)) {
+        console.log(`[Options Manager] ${pos.ticker} $${pos.option_strike}P ITM at ${dte} DTE — no confirmed share delivery in IB, not marking assigned`);
+        continue;
+      }
+      // The put is gone from IB: close it now (managing it further would buy a put we don't
+      // hold). handleAssignment books $0 and sells the covered call against the shares.
       result.assignmentAlerts.push(pos.ticker);
-
-      // Mark the put as assigned so subsequent cycles don't re-trigger
-      await sb.from('paper_trades').update({ option_assigned: true }).eq('id', pos.id);
-
-      // Sell a real covered call against the (about-to-be) assigned shares. The
-      // shared helper places an actual IB order, applies the three-guard strike
-      // rule (never below cost basis), and is idempotent + defers on IB/chain gaps.
-      const acquisitionPrice = pos.option_strike - (pos.option_premium ?? 0);
-      await ensureCoveredCallForAssignedShares({
-        ticker: pos.ticker,
-        acquisitionPrice,
-        contracts: pos.option_contracts ?? 1,
-      });
+      await handleAssignment(pos.id);
     }
+  }
+  if (noIbRows.length) {
+    console.warn(`[Options Manager] Not managing ${noIbRows.length} OPTIONS_PUT row(s) with no ib_order_id (no IB position behind them): ${noIbRows.join(', ')}`);
   }
 
   // ── Process Covered Calls ─────────────────────────────────
   const { data: callData } = await sb
     .from('paper_trades')
-    .select('id, ticker, mode, option_strike, option_expiry, option_premium, option_contracts, option_capital_req, option_assigned, fill_price, status, ib_order_id, ib_close_order_id, roll_count, rolled_from_id')
+    .select('id, ticker, mode, option_strike, option_expiry, option_premium, option_contracts, option_capital_req, option_assigned, fill_price, status, ib_order_id, ib_close_order_id, roll_count, rolled_from_id, metadata')
     .eq('mode', 'OPTIONS_CALL')
     .in('status', ['FILLED', 'PARTIAL']);
 
+  const noIbCalls: string[] = [];
   for (const pos of (callData ?? []) as PositionRow[]) {
     if (!pos.option_strike || !pos.option_expiry) continue;
+    if (pos.ib_order_id == null) {
+      noIbCalls.push(`${pos.ticker} $${pos.option_strike}C`);
+      continue;
+    }
 
     const dte = daysUntil(pos.option_expiry);
     const premiumCollected = pos.option_premium ?? 0;
     const contracts = Math.max(1, pos.option_contracts ?? 1);
 
-    // Check A: Expired — distinguish OTM (worthless, keep premium) vs ITM (called away)
-    if (dte <= 0) {
-      let callPriceAtExpiry: number | null = null;
+    // Check A: Expired (from 16:15 ET on expiry day) — OTM (keep premium) vs ITM (called away)
+    if (canSettleExpiry(pos.option_expiry)) {
+      if (pos.ib_close_order_id) {
+        const staleId = Number(pos.ib_close_order_id);
+        const { data: staleFills } = await sb.from('ib_fills').select('order_id').eq('order_id', staleId).limit(1);
+        if (staleFills?.length) {
+          console.log(`[Options Manager] ${pos.ticker} $${pos.option_strike}C: expired but BTC #${staleId} has fills — waiting for trigger to finalize`);
+          continue;
+        }
+        if (isConnected() && Number.isFinite(staleId)) {
+          try { cancelOrder(staleId); } catch { /* order may already be gone */ }
+        }
+        await sb.from('paper_trades').update({ ib_close_order_id: null }).eq('id', pos.id);
+        pos.ib_close_order_id = null;
+      }
+
+      let expiryClose: number | null = null;
       try {
-        const ccEq = await finnhubFetch<{ c?: number }>(
-          `https://finnhub.io/api/v1/quote?symbol=${pos.ticker}&token=${FINNHUB_KEY}`,
-        );
-        callPriceAtExpiry = ccEq?.c ?? null;
-      } catch { /* non-fatal */ }
+        expiryClose = await fetchExpiryDayClose(pos.ticker, String(pos.option_expiry).slice(0, 10));
+      } catch { /* settleShortOption defers without a close */ }
+      const ib = await readIbHoldings(pos.ticker);
+      const outcome = settleShortOption({
+        right: 'C',
+        strike: pos.option_strike,
+        contracts,
+        expiryClose,
+        ib,
+        daysPastExpiry: -dte,
+      });
+      if (outcome === 'defer') {
+        console.log(`[Options Manager] ${pos.ticker} $${pos.option_strike}C expired — settlement deferred (expiry close ${expiryClose ?? 'n/a'}, IB delivery not confirmed yet)`);
+        continue;
+      }
 
-      const isCalledAway = callPriceAtExpiry !== null && callPriceAtExpiry > pos.option_strike;
-
-      if (isCalledAway) {
-        // Stock ended above call strike → shares called away at strike price.
-        // P&L = premium collected + gain/loss on shares vs acquisition cost (fill_price).
-        // fill_price is the stock price at the time this covered-call record was created
-        // (either the assignment price from the put, or spot price when manually queued).
-        const acquisitionPrice = pos.fill_price ?? pos.option_strike;
-        const sharePnl = (pos.option_strike - acquisitionPrice) * 100 * contracts;
-        const totalPnl = premiumCollected * 100 * contracts + sharePnl;
-        const totalPnlPct = acquisitionPrice > 0 ? (totalPnl / (acquisitionPrice * 100 * contracts)) * 100 : 0;
+      if (outcome === 'exercised') {
+        // Shares called away at the strike: premium + (strike − share basis). fill_price is not
+        // the basis — the fill trigger overwrote it with the option fill (SNOW $335C: 8.30).
+        const premiumDollars = premiumCollected * 100 * contracts;
+        const resolved = await resolveShareBasis(pos, ib);
+        const totalPnl = resolved
+          ? calledAwayPnl(premiumCollected, pos.option_strike, resolved.basis, contracts)
+          : premiumDollars;
+        const sharePnl = totalPnl - premiumDollars;
+        const totalPnlPct = resolved ? (totalPnl / (resolved.basis * 100 * contracts)) * 100 : (premiumCollected / pos.option_strike) * 100;
         await recordTradeClose({
           tradeId: pos.id,
           closePrice: pos.option_strike,
@@ -1056,11 +1250,18 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
           overridePnlPct: totalPnlPct,
           overridePnlSource: 'ib_fill_calculated',
         });
-        const shareLabel = sharePnl >= 0 ? `+$${sharePnl.toFixed(0)} shares` : `-$${Math.abs(sharePnl).toFixed(0)} shares`;
-        persistEvent(pos.ticker, totalPnl >= 0 ? 'success' : 'warning',
-          `📤 ${pos.ticker} $${pos.option_strike} covered call expired ITM — called away at $${pos.option_strike} (premium $${(premiumCollected * 100 * contracts).toFixed(0)} + ${shareLabel} = total $${totalPnl.toFixed(0)})`,
-          { action: 'closed', source: 'options', metadata: { reason: 'called_away', premium: premiumCollected * 100 * contracts, sharePnl, totalPnl, acquisitionPrice, callStrike: pos.option_strike, contracts } }
-        );
+        const usd = (v: number) => `${v < 0 ? '-' : '+'}$${Math.abs(v).toFixed(0)}`;
+        if (resolved) {
+          persistEvent(pos.ticker, totalPnl >= 0 ? 'success' : 'warning',
+            `📤 ${pos.ticker} $${pos.option_strike} covered call expired ITM — called away at $${pos.option_strike} (premium ${usd(premiumDollars)} + shares ${usd(sharePnl)} vs basis $${resolved.basis.toFixed(2)} = total ${usd(totalPnl)})`,
+            { action: 'closed', source: 'options', metadata: { reason: 'called_away', premium: premiumDollars, sharePnl, totalPnl, shareBasis: resolved.basis, shareBasisSource: resolved.source, callStrike: pos.option_strike, contracts } }
+          );
+        } else {
+          persistEvent(pos.ticker, 'error',
+            `${pos.ticker} $${pos.option_strike} covered call called away but the share cost basis is unknown — booked premium ${usd(premiumDollars)} only; share P&L must come from IB`,
+            { action: 'closed', source: 'options', metadata: { reason: 'called_away_basis_unknown', premium: premiumDollars, callStrike: pos.option_strike, contracts } }
+          );
+        }
       } else {
         // OTM — stock stayed below call strike; keep full premium
         await recordTradeClose({
@@ -1083,8 +1284,8 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
 
     if (!isConnected()) continue;
 
-    // A GTC buy-to-close is already live — wait for its fill instead of stacking another order.
-    if (pos.ib_close_order_id) continue;
+    // Called-away P&L needs the share basis after IB no longer holds the shares.
+    await backfillShareBasis(pos);
 
     let stockPrice: number | null = null;
     const ccQ = await finnhubFetch<{ c?: number }>(
@@ -1101,7 +1302,17 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
       ? Math.max(0, (1 - currentCallPremium / premiumCollected) * 100)
       : 0;
     const pnl = (premiumCollected - currentCallPremium) * 100 * contracts;
-    await sb.from('paper_trades').update({ pnl }).eq('id', pos.id);
+    await sb.from('paper_trades').update({ pnl }).eq('id', pos.id).in('status', ['FILLED', 'PARTIAL']);
+
+    // Pending BTC: same rule as puts — the stop (Check D) replaces it, otherwise it is
+    // cancelled after 30 min so the checks below re-run; expiry day keeps the working order.
+    const callStopMultiplier = 2.0;
+    const callStopFires = currentCallPremium > premiumCollected * callStopMultiplier && stockPrice > pos.option_strike;
+    if (pos.ib_close_order_id) {
+      const stale = dte > 0 && isPendingBtcStale(metaOf(pos).btc_placed_at as string | undefined);
+      if (!callStopFires && !stale) continue;
+      if (!(await clearPendingBtc(pos, 'C', callStopFires ? 'stop_loss' : 'stale'))) continue;
+    }
 
     // Check B: Profit capture threshold — auto close when target % reached (same as puts)
     if (profitCapturePct >= profitClosePct) {
@@ -1180,8 +1391,7 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
 
     // Check D: Stop — call premium exceeded 2× collected (stock deep ITM, call is a loser).
     // At 2× collected we've lost as much in the buyback as we originally collected — cut it.
-    const callStopMultiplier = 2.0;
-    if (currentCallPremium > premiumCollected * callStopMultiplier && stockPrice > pos.option_strike) {
+    if (callStopFires) {
       const ibCloseCallStop = await ibBuyToCloseOption(pos.ticker, 'C', pos.option_strike, pos.option_expiry, currentCallPremium, contracts);
       if (!ibCloseCallStop) {
         persistEvent(pos.ticker, 'warning',
@@ -1240,6 +1450,9 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
         );
       }
     }
+  }
+  if (noIbCalls.length) {
+    console.warn(`[Options Manager] Not managing ${noIbCalls.length} OPTIONS_CALL row(s) with no ib_order_id (no IB position behind them): ${noIbCalls.join(', ')}`);
   }
 
   return result;
@@ -1367,20 +1580,22 @@ async function evaluateAndRollCall(
       });
       ibOrderId = r.orderId;
     } catch (err) {
-      console.warn(`[Roll Call] IB order failed for ${pos.ticker} — paper-recording: ${err}`);
+      console.warn(`[Roll Call] IB order failed for ${pos.ticker} — new leg not opened: ${err}`);
     }
   }
 
+  const shareBasis = positiveNumber(metaOf(pos).share_basis);
   await sb.from('paper_trades').insert({
     ticker: pos.ticker,
     mode: 'OPTIONS_CALL',
     signal: 'SELL',
     entry_price: stockPrice,
-    fill_price: ibOrderId ? null : stockPrice,
+    fill_price: null,
     quantity: 1,
     position_size: stockPrice * 100 * contracts,
-    status: ibOrderId ? 'SUBMITTED' : 'FILLED',
-    filled_at: ibOrderId ? null : new Date().toISOString(),
+    status: ibOrderId ? 'SUBMITTED' : 'CANCELLED',
+    ...(ibOrderId ? {} : { close_reason: 'roll_new_leg_failed', closed_at: new Date().toISOString() }),
+    ...(shareBasis ? { metadata: { share_basis: shareBasis, share_basis_source: 'rolled_from' } } : {}),
     opened_at: new Date().toISOString(),
     option_strike: newStrike,
     option_expiry: newExpiryISO,
@@ -1400,12 +1615,23 @@ async function evaluateAndRollCall(
   const creditTag = isCredit
     ? `+$${(netCredit * 100).toFixed(0)} credit`
     : `-$${(Math.abs(netCredit) * 100).toFixed(0)} debit`;
-  const ibTag = ibOrderId ? ` IB#${ibOrderId}` : ' (paper)';
+
+  if (!ibOrderId) {
+    persistEvent(pos.ticker, 'error',
+      `${pos.ticker} call roll: bought back $${pos.option_strike}C but the new $${newStrike}C ${newExpiryISO} order failed — shares uncovered until the wheel reconcile re-sells a call`,
+      { action: 'failed', source: 'options', metadata: { reason: 'roll_new_leg_failed', oldStrike: pos.option_strike, newStrike, newExpiry: newExpiryISO } },
+    );
+    return {
+      rolled: true,
+      reason: 'new_leg_failed',
+      logLine: `${pos.ticker}: closed $${pos.option_strike}C for the roll but the new $${newStrike}C ${newExpiryISO} order failed — shares uncovered`,
+    };
+  }
 
   return {
     rolled: true,
     reason: isCredit ? 'credit_roll' : 'debit_roll',
-    logLine: `${pos.ticker}: call rolled UP $${pos.option_strike}→$${newStrike}C ${newExpiryISO} (${creditTag}, ${annualizedReturn.toFixed(1)}% ann.)${ibTag}`,
+    logLine: `${pos.ticker}: call rolled UP $${pos.option_strike}→$${newStrike}C ${newExpiryISO} (${creditTag}, ${annualizedReturn.toFixed(1)}% ann.) IB#${ibOrderId}`,
   };
 }
 
@@ -1565,16 +1791,23 @@ export async function ensureCoveredCallForAssignedShares(params: {
     }
   }
 
-  // IB's avgCost is the real basis: shares from several assignments blend, and any fill that
-  // sold and re-bought them (losses already realized) resets it. The put-derived basis is only
-  // a fallback for when IB doesn't show the shares yet (right after assignment).
+  // A call is sold only against shares IB has actually delivered (selling ahead of delivery
+  // left a naked call when the put was closed instead of assigned), and only if no other
+  // short option on the ticker already covers them. IB's avgCost is the real basis: shares
+  // from several assignments blend, and any fill that sold and re-bought them resets it.
+  let holdings: IbTickerHoldings | null;
   try {
-    const ibShares = (await requestPositions())
-      .find(p => p.symbol.toUpperCase() === ticker.toUpperCase() && p.secType === 'STK' && p.position > 0);
-    if (ibShares && ibShares.avgCost > 0) acquisitionPrice = ibShares.avgCost;
+    holdings = ibHoldingsFor(await requestPositions(), ticker);
   } catch {
-    return { placed: false, reason: 'no_ib_cost_basis' };
+    return { placed: false, reason: 'no_ib_positions' };
   }
+  if (!holdings || holdings.shares < 100 * contracts || holdings.avgCost <= 0) {
+    return { placed: false, reason: 'shares_not_delivered' };
+  }
+  if (coveredCallCapacity(holdings, await trackedShortPutContracts(ticker)) < contracts) {
+    return { placed: false, reason: 'ib_short_option_on_ticker' };
+  }
+  acquisitionPrice = holdings.avgCost;
 
   // Within 15% of basis: lowest listed ≤30-delta call at or above cost basis, ~45 DTE.
   // Deeper than that the basis is a sunk cost: quality names sell a 25-delta call wherever it
@@ -1634,8 +1867,10 @@ export async function ensureCoveredCallForAssignedShares(params: {
     mode: 'OPTIONS_CALL',
     signal: 'SELL',
     entry_price: stockPrice,
-    // fill_price stores the SHARE cost basis — used by called-away P&L math.
+    // The fill trigger may overwrite fill_price with the option fill; called-away P&L reads
+    // metadata.share_basis.
     fill_price: acquisitionPrice,
+    metadata: { share_basis: acquisitionPrice, share_basis_source: 'ib_avg_cost' },
     quantity: contracts,
     position_size: acquisitionPrice * 100 * contracts,
     status: timedOut ? 'SUBMITTED' : 'FILLED',
@@ -1825,6 +2060,36 @@ async function exitUnderwaterWheelShares(): Promise<void> {
     const qty = Math.round(stk?.position ?? 0);
     if (qty <= 0 || qty !== Math.round(lot.shares)) continue;
 
+    // A prior sale that timed out stays recorded (pre-stamped) so a late fill can attach. Here IB
+    // shows no working order and still holds every share, so it never executed: retire the row
+    // unless the fill is already in ib_fills.
+    const { data: unconfirmed } = await sb
+      .from('paper_trades')
+      .select('id, ib_close_order_id')
+      .eq('ticker', sym)
+      .eq('mode', 'OPTIONS_PUT')
+      .eq('close_reason', WHEEL_SHARES_SOLD_REASON)
+      .eq('status', 'CLOSED')
+      .is('close_price', null)
+      .gte('closed_at', new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString());
+    let priorSaleFilled = false;
+    for (const u of (unconfirmed ?? []) as Array<{ id: string; ib_close_order_id: string | null }>) {
+      const oid = Number(u.ib_close_order_id);
+      const { data: fills } = Number.isFinite(oid)
+        ? await sb.from('ib_fills').select('order_id').eq('order_id', oid).limit(1)
+        : { data: [] };
+      if (fills?.length) { priorSaleFilled = true; continue; }
+      await sb.from('paper_trades')
+        .update({ status: 'CANCELLED', close_reason: 'wheel_exit_failed' })
+        .eq('id', u.id);
+      console.log(`[WheelExit] ${sym}: prior sale #${u.ib_close_order_id} never executed (no IB order, no fill, ${qty} shares still held) — marked CANCELLED`);
+    }
+    if (priorSaleFilled) {
+      console.log(`[WheelExit] ${sym}: a prior sale has IB fills but IB still shows ${qty} shares — waiting for positions to settle`);
+      _wheelExitRetryAfter.set(sym, Date.now() + 10 * 60 * 1000);
+      continue;
+    }
+
     const orderId = getNextOrderId();
     const now = new Date().toISOString();
     const { data: row, error: insErr } = await sb.from('paper_trades').insert({
@@ -1870,6 +2135,15 @@ async function exitUnderwaterWheelShares(): Promise<void> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       _wheelExitRetryAfter.set(sym, Date.now() + WHEEL_EXIT_RETRY_MS);
+      // Our 30s wait expiring is not an IB rejection — the MKT order may still fill. Keep the
+      // pre-stamped row so the trigger attaches the fill; the next run retires it if IB never executed.
+      if (isOrderTimeoutError(msg)) {
+        persistEvent(sym, 'warning',
+          `${sym} wheel share sale #${orderId} not confirmed within 30s — left pending; the IB fill will close it`,
+          { action: 'pending', source: 'options', metadata: { reason: 'wheel_exit_unconfirmed', ibOrderId: orderId, error: msg } }
+        );
+        continue;
+      }
       const still = (await requestPositions().catch(() => []))
         .find(p => p.symbol.toUpperCase() === sym && p.secType === 'STK');
       const unsold = Math.round(still?.position ?? 0) === qty;
@@ -1880,7 +2154,7 @@ async function exitUnderwaterWheelShares(): Promise<void> {
       }
       persistEvent(sym, 'error',
         unsold
-          ? `${sym} wheel share sale failed (${msg}) — IB still holds ${qty}; retrying in 1h`
+          ? `${sym} wheel share sale rejected by IB (${msg}) — IB still holds ${qty}; retrying in 1h`
           : `${sym} wheel share sale unconfirmed (${msg}) — IB no longer shows ${qty} shares; P&L will come from the IB fill`,
         { action: 'failed', source: 'options', metadata: { reason: 'wheel_exit_failed', ibOrderId: orderId, error: msg } }
       );

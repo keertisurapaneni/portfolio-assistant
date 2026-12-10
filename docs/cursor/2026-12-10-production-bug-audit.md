@@ -1,0 +1,98 @@
+# Production bug audit — options (Dec 10, 2026)
+
+**Goal:** find and fix, as a system, the bugs that lose money or corrupt trade state, instead of patching individual trades.
+**Scope so far:** options (wheel, credit/debit spreads, scalps). Day trades and swing trades come next.
+**Method:** each strategy was audited read-only against the code and live IB and DB data. The fixes are then made by strategy, with tests, and shipped in one PR. Each shipped fix also gets a row in `discrepancy-fixes-log.md`.
+
+Status key: **Done** = code written and tested locally, not deployed. **In progress** = a fix agent is editing. **Needs consent** = production DB change awaiting approval. **Deferred** = found, not fixed in this round.
+
+---
+
+## Cross-cutting
+
+| # | Bug | Evidence | Fix | Status |
+|---|-----|----------|-----|--------|
+| X1 | No check compares IB option positions with the DB. Short options with no DB row (from partial buy-backs and double scalp sells) go unnoticed and get assigned into untracked stock. | IB is short JNJ 255P (Dec 11), NVDA 133P (Dec 11) and DOCU 72P (Dec 24) with no open row. | New `lib/option-position-reconciler.ts`, run every 15 min from 10:00 to 3:45 ET. It buys back IB shorts that no open row accounts for, after the mismatch shows on 2 runs ≥10 min apart and no orders are working on that ticker. It needs a valid quote, records the trade before placing the order, and cancels and retries if the order doesn't fill. Long-side mismatches get an alert only. | Done (test: flags exactly the 3 above) |
+| X2 | The `ib_fills` trigger closes a whole row on the first partial close fill and leaves `pnl` stale. | JNJ was closed after 1 of 2 contracts were bought back. `pnl` disagrees with `ib_pnl` on PANW (wrong sign), HD, AAPL and META. | Migration `20261210000001_ib_fill_trigger_partial_close_guard.sql`: the close branch requires filled qty ≥ contracts (spreads excluded) and sets `pnl` = IB's realized P&L. | Needs consent |
+| X3 | The trigger is attached twice (`sync_ib_fill_trigger` + `trg_sync_ib_fill_paper`), so every fill runs it twice. | Seen in `pg_trigger`. | The same migration drops `trg_sync_ib_fill_paper`. | Needs consent |
+| X4 | `requestPositions()` dropped the option right, strike and expiry, so nothing could match options position by position. | — | `PositionData` gains `right`/`strike`/`expiry` for OPT positions. `placeOptionsOrder` accepts `preAllocatedOrderId`, so `ib_close_order_id` can be stamped before the fill arrives. | Done |
+| X5 | The Finnhub earnings lookup without `from`/`to` always returns `[]`, so the earnings gates never block. | MU (Dec 17) and NKE (Dec 16) appear only when a date range is passed. | Pass a date window, and fail closed on errors. Spreads: `getUpcomingEarnings()` with a window of today → target DTE + 7 days (52 days; it was 45). | Done |
+
+## Wheel (cash-secured puts and covered calls)
+
+| # | Bug | Evidence | Fix | Status |
+|---|-----|----------|-----|--------|
+| W1 | The fill trigger overwrites the covered-call share basis in `fill_price` with the option fill, so a call-away books huge phantom profit. | SNOW 335C basis went from $291.51 to $8.30. About $240K of phantom profit across 6 calls would disable the loss breaker. | Store the basis in `metadata.share_basis`, falling back to IB's average cost. | Done |
+| W2 | A pending buy-to-close order freezes the stop, the ≤3-day close and assignment checks until expiry, and is never repriced. | AVGO 325P is in the money, stuck behind an unfilled $8.10 buy-back (#302363). | Pending buy-backs expire after 30 min, and the stop still runs while one is pending. | Done |
+| W3 | The ≤3-day forced close falls through to assignment handling and sells a "covered" call with no shares. | Found in code. | `continue` after the forced close. Covered calls require IB to hold the shares. | Done |
+| W4 | Expiry is settled around 9:30 AM ET on expiry day (DTE is computed in UTC) using the opening quote. | `closed_at` timestamps of 13:30–14:40 UTC on expiry dates. | Compute DTE on the ET date, and settle only after 4:15 PM ET. | Done |
+| W5 | When the Yahoo SPY fetch fails, the scanner silently assumes bull mode. | The AMZN 235P sold Dec 9 while SPY was below its 200-day average. | Missing SPY data aborts the scan. | Done |
+| W6 | The UI "options scan" button places orders with no daily cap, no loss breaker and no market-hours check. | Found in code. | Shared gates in `scheduler.ts` (`countOptionsPutsOpenedToday`, `getOptionsMonthlyLoss`). Outside the gates the button only shows results. | Done |
+| W7 | The monthly loss breaker sums stale `pnl`. | December is off by about $2.3K. | The breaker uses `ib_pnl ?? pnl`. The auto-tuner (Rule G, edge function `auto-tune-strategy-config`) now uses `ib_pnl ?? pnl` and ignores the reconciler's buy-back rows. | Done |
+| W8 | Bear mode targets 21 DTE while the "close winners at ≤21 days" rule closes them on their first flat mark. Bear-mode sizing only halves the capital check. | Found in code. | The winner rule requires ≥25% profit. Bear mode scales the contract count. | Done |
+| W9 | A failed roll writes a FILLED row that IB doesn't hold. | Found in code. | A failed roll is recorded as CANCELLED. | Done |
+| W10 | When a wheel stock exit times out but fills late, its P&L is lost (the row is marked CANCELLED). | Suspected. | On timeout the row stays pending and the fill closes it. | Done |
+| W11 | The `options_scan_results` upsert sends `bear_mode`, a column that doesn't exist, so no scan result has ever saved. | 42703 errors, silently ignored. | Drop the field from the upsert. | Done |
+| W12 | The liquidity gate divides by mid − $0.05, which inflates the spread % on cheap contracts. | KO showed 371%. | Fix the math. | Done |
+
+## Spreads (bull put, bear call, bear put)
+
+| # | Bug | Evidence | Fix | Status |
+|---|-----|----------|-----|--------|
+| S1 | Spread width was `long − short`, which is negative for bear calls, so the stop math was inverted. | AMZN bear call: −$1,251. | `Math.abs(short − long)`. | Shipped (#527) |
+| S2 | With IB disconnected, the close path still marks rows CLOSED in the DB. | Found in code. | Without an IB order, the row is not closed. | Done |
+| S3 | The spread manager ran at 4:00 and 4:30 PM, after the close. | Cron `0,30 10-16`. | Cron `0,30 10-15`, so the last run is 3:30 PM. | Done |
+| S4 | DTE is computed in UTC, and expired spreads were settled before expiry. | Found in code. | ET-based DTE, settled only after expiry. | Done |
+| S5 | The bear put 3-DTE backstop didn't place a real order, and its stops acted on invalid quotes. | Found in code. | Real orders, and only on a valid bid/ask. | Done |
+| S6 | BAG (combo) fills were counted as leg fills. | Found in code. | Exclude BAG fills. | Done |
+| S7 | The bear put debit was priced wrong. | Found in code. | Debit = long ask − short bid. | Done |
+| S8 | A single contract that exceeds the risk cap is still placed. | Found in code. | Skip the trade. | Done |
+| S9 | Cancel and re-place happen in the same pass, and DB write errors are unchecked. | Found in code. | Separate passes, and check write errors. | Done |
+
+## Scalps (OPTIONS_SCALP, SPY basketball)
+
+| # | Bug | Evidence | Fix | Status |
+|---|-----|----------|-----|--------|
+| C1 | The manager, the 3:30 basketball close and the 3:45 EOD sweep close the same row concurrently and oversell. | Dec 9: NVDA 133P, 2 held, 3 sold. IB is now short 1. | Per-trade lock plus DB claim, and sells capped at what IB holds. The manager skips runs from 3:25 PM on. | In progress (scheduler part done) |
+| C2 | The close path marks CLOSED or PARTIAL even when the sell timed out, and never stamps `ib_close_order_id`. | SMH and PLTR were marked CLOSED before IB filled them (one fill came 49 min later). | Stamp the order id first, leave the status alone on timeout, and cancel/replace at EOD until IB is flat. | In progress |
+| C3 | Every scalp sell creates a ghost `DAY_TRADE` row, and the ghosts block real day trades through `same_day_reentry`. | 27 ghost rows since Dec 8. SPY and QQQ day trades were blocked today. | Comes from C2 (stamping `ib_close_order_id`). | In progress |
+| C4 | On expiry day, null greeks write off OTM contracts with no sell, while ITM contracts are sold at a stale intrinsic value. | 17 historical write-offs with no sell. | Always send a marketable sell while IB holds the contract. | In progress |
+| C5 | Partial exits assume 2 contracts, so a 1-contract basketball trade becomes a naked short. | Found in code. | Default to `option_contracts`, no partials below 2 contracts, never sell more than IB holds. | In progress |
+| C6 | No handling for early-close days. Dec 24 closes at 1:00 PM. | Found in code. | New `lib/market-calendar.ts`, plus earlier cutoffs and sweeps on those days. | In progress |
+| C7 | The daily cap of 5 doesn't count open trades (the `.neq` filter drops NULL `close_reason`). | 7 entries Dec 8 and 6 on Dec 9. | Fix the filter and exclude ghost rows. | In progress |
+| C8 | A partial or late entry fill leaves an untracked long option (the `.maybeSingle()` lookup errors whenever 2 fill rows exist). | Data shape confirmed. | Sum the execution rows, and insert a row with the actual quantity. | In progress |
+| C9 | "0DTE" scalps silently resolve to next-day contracts (the expiry offset fallback). | TQQQ and SMH on Dec 8. | Scalps require an exact expiry match. | In progress |
+| C10 | AMD scalps can't be closed: there are two option classes and no conId is stored. | Found in code. | Store the conId at entry and close by conId. | In progress |
+| C11 | Exit thresholds use mid − $0.05 or the model price. | IWM: the "−50%" stop fired at −33%. | Raw mid for thresholds, a real bid/ask required, sell limits off the bid. | In progress |
+| C12 | `reconcile-executions.ts` recomputes option P&L with no ×100. | Found in code. | Options math, or skip option rows. | In progress |
+| C13 | The ORB scan never fires in winter (13:30 UTC is hardcoded as 9:30 ET). | The log never shows a valid ORB. | DST-correct ET times. | In progress |
+| C14 | The basketball daily cap counts every 0DTE scalp. | 29 "Daily cap reached" lines today. | Count only basketball rows. | In progress |
+
+### Spread fixes: known limitations
+- Within 7 DTE, a stale close is cancelled on one cycle and replaced on the next, so for up to 30 minutes at a time no close is working. This is deliberate: the old same-pass cancel and re-place could double-close if the cancel hadn't taken effect. Possible follow-up: confirm the cancel through `orderStatus`, then re-place in the same pass.
+- The bear put debit uses the ATM bid minus the OTM ask (a lower bound on the real long ask minus short bid), so the limit may sit unfilled but never overpays. Follow-up: add the ATM ask and OTM bid to `SpreadStrikeResult` in `options-chain.ts`.
+- After expiry, a bear put that expired between its strikes is left open with an alert for a human, because the stock delivered depends on IB's exercise.
+- The stale-order guards are in memory and reset on a restart.
+- Not yet audited for combo (BAG) rows: `reconcile-executions.ts:483` and the `ib_fills` reads in `scheduler.ts` (~943–1564).
+
+### Wheel fixes: extra finding and behavior changes
+- Also found: the put loop loaded covered calls too and booked them `expired_worthless` at expiry before the call-away check ran. Fixed (the put loop skips calls).
+- Behavior changes: every pending buy-back is cancelled and re-priced on the first cycle after restart; expiry-day puts are managed until 4:15 PM ET; the UI scan places nothing outside market hours; in bear mode, a ticket halved below 1 contract is skipped (needs a decision).
+- Fails safe for now: any short option on a ticker blocks a new covered call, including a credit-spread leg. It can be narrowed to short calls now that IB positions report put/call.
+
+## Deferred / next rounds
+
+- Day-trade and swing-trade audit, using the same method.
+- A daily data sanity check (IB vs DB positions, P&L and ghost rows) with Slack alerts.
+- Run the `*.test.ts` files in CI.
+- A buy-back stop for short puts, and an ask-first option for the underwater rule (proposed, not approved).
+- PENG −88 stock short in IB: check why the stock short reconciler didn't catch it.
+
+## Ship checklist
+
+1. All fix agents report, and their changes are reviewed.
+2. `npx tsc --noEmit` and all `src/lib/*.test.ts` pass, and the app build passes.
+3. Add rows to `discrepancy-fixes-log.md` in the same commit.
+4. PR, then squash merge.
+5. With consent, apply migration `20261210000001` to production.
+6. Rebuild and restart the auto-trader outside 3:45–4:40 PM ET with no order awaiting fill, then verify the startup log and the first reconciler run.

@@ -17,9 +17,9 @@
  *     - Close < prior day low (breakdown) OR
  *     - Close < 5-day EMA (short-term momentum shift)
  *
- * Exit rules:
- *   - Profit: close when spread value ≥ debit × 1.75 (75% gain)
- *   - Stop:   close when spread value ≤ debit × 0.50 (50% loss)
+ * Exit rules (all via a real sell-to-close order, 9:30–16:00 ET only):
+ *   - Profit: close when spread value ≥ debit × 1.75 (75% gain) — validated quotes only
+ *   - Stop:   close when spread value ≤ debit × 0.50 (50% loss) — validated quotes only
  *   - Time:   close at DTE ≤ 3 (avoid assignment risk on short put)
  *
  * Strike selection: long put ≈ 50-60 delta (ATM), short put ≈ 20 delta (1σ down)
@@ -34,7 +34,10 @@
 import { findSpreadStrikes, getOptionGreeksForContract } from './options-chain.js';
 import { getSupabase, createAutoTradeEvent } from './supabase.js';
 import { recordTradeClose } from './trade-closer.js';
-import { finalizeSpreadClose, resolveEntryCash } from './spread-close-finalizer.js';
+import { finalizeSpreadClose, resolveEntryCash, checkCloseOrderGuard, stampCloseOrder } from './spread-close-finalizer.js';
+import { bearPutDebit, bearPutExitReason, isValidQuote } from './spread-fills.js';
+import { dteEt, isPastExpiry, isRegularTradingHours, normalizeYmd, fetchExpiryDayClose } from './option-settlement.js';
+import { getUpcomingEarnings } from './credit-spread-scanner.js';
 import { fetchDailyBars, fetchQuote } from './yahoo-finance.js';
 import { isConnected, placeVerticalSpreadOrder, getDefaultAccount } from '../ib-connection.js';
 import { finnhubFetch, FINNHUB_KEY } from './finnhub.js';
@@ -70,6 +73,7 @@ const BEAR_PUT_WATCHLIST = [
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 const TARGET_DTE = 45;           // target 30–60 DTE, 45 is sweet spot
+const EARNINGS_LOOKAHEAD_DAYS = TARGET_DTE + 7;
 const MAX_BEAR_PUT_POSITIONS = 3;
 /** Auto-executed bear put entries are OFF unless explicitly enabled (see runBearPutScan). */
 const BEAR_PUT_AUTO_ENTRY_ENABLED = process.env.BEAR_PUT_AUTO_ENTRY === 'on';
@@ -205,6 +209,12 @@ async function scanTickerForBearPut(
   if (price < MIN_STOCK_PRICE) return { ticker, skipped: true, reason: `price_too_low:${price}` };
   checks.price = `$${price.toFixed(2)}`;
 
+  // Gate 3.5: Earnings blackout — an earnings gap inside the spread's life is a coin flip. Fail closed.
+  const earnings = await getUpcomingEarnings(ticker, EARNINGS_LOOKAHEAD_DAYS);
+  if (!earnings) return { ticker, skipped: true, reason: 'earnings_data_unavailable' };
+  if (earnings.daysAway !== null) return { ticker, skipped: true, reason: `earnings_in_${earnings.daysAway}d` };
+  checks.earnings = `none_within_${EARNINGS_LOOKAHEAD_DAYS}d`;
+
   // Gate 4: Fetch daily bars (3 months for SMA20, RSI, EMA5)
   const bars = await fetchDailyBars(ticker, '3mo');
   if (!bars || bars.length < 25) return { ticker, skipped: true, reason: 'insufficient_bar_data' };
@@ -266,18 +276,13 @@ async function scanTickerForBearPut(
   const strikeResult = await findSpreadStrikes(ticker, price, 'P', TARGET_DTE, 0);
   if (!strikeResult) return { ticker, skipped: true, reason: 'no_qualifying_strikes' };
 
-  const longStrike = strikeResult.sellStrike;  // ATM put we BUY
-  const shortStrike = strikeResult.buyStrike;  // OTM put we SELL
-  const width = longStrike - shortStrike;
-
-  // Debit ≈ cost to buy the spread = long put ask - short put bid
-  // Approximated from BS prices: debit ≈ (long BS price) - (short BS price) with bid/ask crossing
-  const netDebit = Math.max(0, (strikeResult.sellPremium + strikeResult.buyPremium * 0.1));
-  // More accurate: debit = long put theoretical - short put theoretical + bid/ask slippage
-  // Using available data: long put premium (sellPremium = bid of ATM for credit) ≈ ATM put value
-  // Simple estimate: netDebit ≈ width - netCredit  (debit + credit = width in theory)
-  const netDebitEstimate = width - strikeResult.netCredit;
-  const debitPct = netDebitEstimate / width;
+  const debit = bearPutDebit(strikeResult);
+  const { longStrike, shortStrike, width } = debit;
+  if (debit.netDebit === null || debit.debitPct === null) {
+    return { ticker, skipped: true, reason: `no_valid_debit:${strikeResult.sellPremium}/${strikeResult.buyPremium}` };
+  }
+  const netDebitEstimate = debit.netDebit;
+  const debitPct = debit.debitPct;
 
   if (debitPct > MAX_DEBIT_PCT_OF_WIDTH) {
     return { ticker, skipped: true, reason: `debit_too_high:${(debitPct * 100).toFixed(0)}%_of_width` };
@@ -429,7 +434,7 @@ export async function runBearPutScan(autoExecute = false): Promise<void> {
       const expiryIso = `${ticket.expiry.slice(0, 4)}-${ticket.expiry.slice(4, 6)}-${ticket.expiry.slice(6, 8)}`;
 
       // Insert paper_trade record
-      const { data: inserted } = await sb.from('paper_trades').insert({
+      const { data: inserted, error: insertErr } = await sb.from('paper_trades').insert({
         ticker: ticket.ticker,
         signal: 'SELL',
         mode: 'CREDIT_SPREAD',
@@ -450,6 +455,19 @@ export async function runBearPutScan(autoExecute = false): Promise<void> {
         notes: `BEAR_PUT: buy $${ticket.longStrike}/${ticket.shortStrike} exp ${expiryIso} | ${ticket.contracts}x | debit $${(ticket.netDebit * 100 * ticket.contracts).toFixed(0)} | ${ticket.checksDetail.breakdown}`,
         opened_at: new Date().toISOString(),
       }).select().single();
+
+      if (insertErr) {
+        console.error(`[Bear Put Scanner] CRITICAL: IB order #${orderId} placed for ${ticket.ticker} but paper_trades insert failed — ${insertErr.message}`);
+        await createAutoTradeEvent({
+          ticker: ticket.ticker,
+          mode: 'CREDIT_SPREAD',
+          event_type: 'error',
+          action: 'failed',
+          message: `[Bear Put] ⚠️ CRITICAL: ${ticket.longStrike}/${ticket.shortStrike} ${expiryIso} order #${orderId} is live in IB but the paper_trades insert failed (${insertErr.message}) — position is untracked, check IB`,
+          metadata: { ibOrderId: orderId, longStrike: ticket.longStrike, shortStrike: ticket.shortStrike, expiry: expiryIso, contracts: ticket.contracts, limitPrice, error: insertErr.message },
+        }).catch(() => {});
+        continue;
+      }
 
       await createAutoTradeEvent({
         ticker: ticket.ticker,
@@ -479,9 +497,79 @@ export async function runBearPutScan(autoExecute = false): Promise<void> {
 
 // ── Position Manager ──────────────────────────────────────────────────────────
 
+/** Expired rows that need a human (stock left at IB) — alerted once per process. */
+const expiredBearPutAlerted = new Set<string>();
+
+/**
+ * Settle a bear put whose options have expired without a close fill, from the expiry-day close.
+ * Only outcomes that leave no stock at IB are booked: close ≥ long strike (both legs worthless) and
+ * close < short strike (exercise and assignment net out to the width). Between the strikes the long put
+ * is exercised into a short stock position that reconcileIBShorts covers and books, so the row is left
+ * for a human instead of double-counting.
+ */
+async function settleExpiredBearPut(
+  pos: { id: string | number; ticker: string; option_expiry?: string | null },
+  p: { longStrike: number; shortStrike: number; debitPaid: number; contracts: number },
+): Promise<void> {
+  const expiryYmd = normalizeYmd(pos.option_expiry);
+  const spot = expiryYmd ? await fetchExpiryDayClose(pos.ticker, expiryYmd) : null;
+  if (!expiryYmd || spot === null) {
+    console.warn(`[Bear Put Manager] ${pos.ticker}: expired ${expiryYmd ?? '?'} — expiry-day close not final/unavailable, settlement deferred (will retry)`);
+    return;
+  }
+
+  let value: number;
+  let closeReason: string;
+  if (spot >= p.longStrike) {
+    value = 0;
+    closeReason = 'expired_worthless';
+  } else if (spot < p.shortStrike) {
+    value = p.longStrike - p.shortStrike;
+    closeReason = 'expired_max_gain';
+  } else {
+    console.warn(`[Bear Put Manager] ${pos.ticker} ${p.longStrike}/${p.shortStrike}: expired between strikes at $${spot.toFixed(2)} — stock position at IB, needs manual settlement`);
+    if (!expiredBearPutAlerted.has(String(pos.id))) {
+      expiredBearPutAlerted.add(String(pos.id));
+      await createAutoTradeEvent({
+        ticker: pos.ticker,
+        mode: 'CREDIT_SPREAD',
+        event_type: 'error',
+        action: 'failed',
+        message: `[Bear Put] ⚠️ ${p.longStrike}/${p.shortStrike} expired between strikes (close $${spot.toFixed(2)}) with no close fill — long put exercised into short stock at IB. Row left open: settle it against IB`,
+        metadata: { reconcile_type: 'bear_put_expired_itm', spot, expiry: expiryYmd, tradeId: pos.id },
+      }).catch(() => {});
+    }
+    return;
+  }
+
+  const settledPnl = (value - p.debitPaid) * 100 * p.contracts;
+  const debitTotal = p.debitPaid * 100 * p.contracts;
+  await recordTradeClose({
+    tradeId: String(pos.id),
+    closePrice: value,
+    closeReason,
+    status: 'CLOSED',
+    accountType: 'paper',
+    overridePnl: settledPnl,
+    overridePnlPct: debitTotal > 0 ? (settledPnl / debitTotal) * 100 : 0,
+    overridePnlSource: 'estimated',
+    extraUpdates: { closed_at: `${expiryYmd}T20:00:00.000Z` },
+  });
+  await createAutoTradeEvent({
+    ticker: pos.ticker,
+    mode: 'CREDIT_SPREAD',
+    event_type: settledPnl >= 0 ? 'info' : 'warning',
+    action: 'closed',
+    message: `Bear Put ${p.longStrike}/${p.shortStrike} expired — ${closeReason} at $${spot.toFixed(2)} | P&L ${settledPnl < 0 ? '-' : ''}$${Math.abs(settledPnl).toFixed(0)} (commissions excluded)`,
+    metadata: { closeReason, settledPnl, spot, expiry: expiryYmd },
+  });
+  console.log(`[Bear Put Manager] EXPIRED: ${pos.ticker} Bear Put ${p.longStrike}/${p.shortStrike} → ${closeReason} P&L $${settledPnl.toFixed(0)}`);
+}
+
 /**
  * Manage open Bear Put Debit Spread positions.
- * Checks profit target (75%), stop loss (50%), and DTE backstop (≤3 DTE).
+ * Checks profit target (75%) and stop loss (50%) on validated quotes, and closes with a real
+ * sell-to-close order at DTE ≤ 3 (market hours only).
  * Note: NO 21-DTE time exit — debit spreads are managed by profit/loss rules only.
  */
 export async function manageBearPutPositions(): Promise<void> {
@@ -500,6 +588,8 @@ export async function manageBearPutPositions(): Promise<void> {
 
   for (const pos of positions) {
     try {
+      if ((await checkCloseOrderGuard(pos, '[Bear Put Manager]')) === 'wait') continue;
+
       // Close order in flight: the DB trigger never finalizes spread closes (combo fills have
       // realized_pnl=null), so finalize here from the actual leg fills once both legs are complete.
       // Stale/unfilled close orders are cancelled + cleared by manageCreditSpreadPositions, which also
@@ -539,47 +629,12 @@ export async function manageBearPutPositions(): Promise<void> {
       const shortStrike = pos.spread_short_strike as number;
       const spreadWidth = longStrike - shortStrike;
 
-      const expiryDate = pos.option_expiry ? new Date(pos.option_expiry) : null;
-      const dte = expiryDate ? Math.ceil((expiryDate.getTime() - Date.now()) / 86_400_000) : 999;
+      const dte = dteEt(pos.option_expiry);
 
-      // ── DTE backstop ──────────────────────────────────────────────────────
-      if (dte <= DTE_BACKSTOP) {
-        const expiryQuote = await getStockQuote(pos.ticker);
-        const stockPx = expiryQuote?.price ?? null;
-        let settledValue = 0;
-        let closeReason = 'dte_backstop_worthless';
-
-        if (stockPx !== null) {
-          // Bear Put intrinsic: max(0, longStrike - stock) - max(0, shortStrike - stock)
-          settledValue = Math.min(
-            spreadWidth,
-            Math.max(0, longStrike - stockPx) - Math.max(0, shortStrike - stockPx)
-          );
-          if (stockPx <= shortStrike) closeReason = 'dte_backstop_max_gain';
-          else if (stockPx < longStrike) closeReason = 'dte_backstop_partial_gain';
-          else closeReason = 'dte_backstop_worthless';
-        }
-
-        const settledPnl = (settledValue - debitPaid) * 100 * contracts;
-        await recordTradeClose({
-          tradeId: pos.id,
-          closePrice: settledValue,
-          closeReason,
-          status: 'CLOSED',
-          accountType: 'paper',
-          overridePnl: settledPnl,
-          overridePnlPct: debitPaid > 0 ? (settledPnl / (debitPaid * 100 * contracts)) * 100 : 0,
-          overridePnlSource: 'estimated',
-        });
-        await createAutoTradeEvent({
-          ticker: pos.ticker,
-          mode: 'CREDIT_SPREAD',
-          event_type: settledPnl >= 0 ? 'info' : 'warning',
-          action: 'closed',
-          message: `Bear Put ${longStrike}/${shortStrike} DTE backstop — ${closeReason} | P&L $${settledPnl.toFixed(0)}`,
-          metadata: { closeReason, settledPnl, dte, stockPx },
-        });
-        console.log(`[Bear Put Manager] DTE BACKSTOP: ${pos.ticker} Bear Put ${longStrike}/${shortStrike} → ${closeReason} P&L $${settledPnl.toFixed(0)}`);
+      // The DTE backstop below closes with a real order before expiry. Reaching this means that order
+      // never filled; IB has settled the options, so settle the row from the expiry-day close.
+      if (isPastExpiry(pos.option_expiry)) {
+        await settleExpiredBearPut(pos, { longStrike, shortStrike, debitPaid, contracts });
         continue;
       }
 
@@ -594,6 +649,11 @@ export async function manageBearPutPositions(): Promise<void> {
       const expiryStr = pos.option_expiry ? pos.option_expiry.replace(/-/g, '') : '';
       let currentSpreadValue = debitPaid; // default: no change
       let pricingSource: 'greeks' | 'intrinsic' = 'intrinsic';
+      // Bear Put intrinsic: max(0, longStrike - stock) - max(0, shortStrike - stock)
+      const intrinsic = Math.min(
+        spreadWidth,
+        Math.max(0, longStrike - stockPx) - Math.max(0, shortStrike - stockPx)
+      );
 
       // Try live greeks for accurate pricing
       if (expiryStr && longStrike && shortStrike) {
@@ -601,20 +661,18 @@ export async function manageBearPutPositions(): Promise<void> {
           getOptionGreeksForContract(pos.ticker, longStrike, expiryStr, 'P', stockPx).catch(() => null),
           getOptionGreeksForContract(pos.ticker, shortStrike, expiryStr, 'P', stockPx).catch(() => null),
         ]);
-        if (longGreeks && shortGreeks) {
+        if (isValidQuote(longGreeks) && isValidQuote(shortGreeks)) {
           // Sell-to-close value: sell the long leg at its bid, buy back the short leg at its ask
           const closeCredit = longGreeks.bid - shortGreeks.ask;
           currentSpreadValue = Math.max(0, closeCredit);
           pricingSource = 'greeks';
+        } else if (longGreeks && shortGreeks) {
+          console.log(`[Bear Put Manager] ${pos.ticker}: leg quotes not usable (long ${longGreeks.bid}/${longGreeks.ask}, short ${shortGreeks.bid}/${shortGreeks.ask}) — intrinsic estimate instead`);
         }
       }
 
       if (pricingSource === 'intrinsic') {
-        // Bear Put intrinsic: max(0, longStrike - stock) - max(0, shortStrike - stock) + 10% time buffer
-        const intrinsic = Math.min(
-          spreadWidth,
-          Math.max(0, longStrike - stockPx) - Math.max(0, shortStrike - stockPx)
-        );
+        // + 10% of width as a time-value buffer. Display/limit only: target and stop need real quotes.
         currentSpreadValue = intrinsic + spreadWidth * 0.10;
         console.log(`[Bear Put Manager] ${pos.ticker}: greeks unavailable, intrinsic estimate $${currentSpreadValue.toFixed(2)} (stock $${stockPx.toFixed(2)} vs ${longStrike}/${shortStrike})`);
       }
@@ -625,23 +683,35 @@ export async function manageBearPutPositions(): Promise<void> {
       const pnlTotal = pnlPerShare * 100 * contracts;
       const pnlPct = debitPaid > 0 ? (pnlPerShare / debitPaid) * 100 : 0; // % of debit paid
 
-      let closeReason: string | null = null;
-
-      // Rule 1: Profit target — 75% gain on debit paid
-      if (currentSpreadValue >= debitPaid * PROFIT_TARGET_MULT) {
-        closeReason = 'profit_target_75pct';
-      }
-
-      // Rule 2: Stop loss — 50% loss of debit paid
-      if (currentSpreadValue <= debitPaid * STOP_LOSS_MULT) {
-        closeReason = 'stop_loss_50pct';
-      }
+      // Profit target (75% gain) and stop (50% loss) need validated quotes; DTE backstop (≤3) always applies.
+      const closeReason = bearPutExitReason({
+        spreadValue: currentSpreadValue,
+        debitPaid,
+        pricingSource,
+        dte,
+        profitTargetMult: PROFIT_TARGET_MULT,
+        stopLossMult: STOP_LOSS_MULT,
+        dteBackstop: DTE_BACKSTOP,
+      });
 
       console.log(`[Bear Put Manager] ${pos.ticker} Bear Put ${longStrike}/${shortStrike}: stock $${stockPx.toFixed(2)} spreadVal=$${currentSpreadValue.toFixed(2)} debit=$${debitPaid.toFixed(2)} P&L=$${pnlTotal.toFixed(0)} (${pnlPct.toFixed(0)}%) ${dte}DTE [${pricingSource}]`);
 
       if (!closeReason) continue;
 
       console.log(`[Bear Put Manager] ${pos.ticker} → ${closeReason} (P&L: $${pnlTotal.toFixed(0)}, ${pnlPct.toFixed(0)}% of debit, ${dte} DTE)`);
+
+      if (!isRegularTradingHours()) {
+        console.warn(`[Bear Put Manager] ${pos.ticker} ${closeReason} triggered outside 9:30–16:00 ET — close deferred to the next market-hours cycle`);
+        await createAutoTradeEvent({
+          ticker: pos.ticker,
+          mode: 'CREDIT_SPREAD',
+          event_type: 'warning',
+          action: 'skipped',
+          message: `Bear Put ${longStrike}/${shortStrike}: ${closeReason} triggered outside market hours (priced via ${pricingSource}) — no order placed, re-checking next market-hours cycle`,
+          metadata: { closeReason, estimatedPnl: pnlTotal, dte, pricingSource, deferred: 'outside_rth' },
+        }).catch(() => {});
+        continue;
+      }
 
       // ── Place sell-to-close order ─────────────────────────────────────────
       let ibCloseOrderId: number | null = null;
@@ -650,7 +720,9 @@ export async function manageBearPutPositions(): Promise<void> {
       console.log(`[Bear Put Manager] ${pos.ticker} close attempt — IB connected: ${ibConnected}`);
 
       if (ibConnected && longStrike && shortStrike && pos.option_expiry) {
-        const closeLimit = Math.max(0.01, currentSpreadValue * 0.95); // 5% below estimate
+        // Intrinsic + buffer overstates what we can sell for; without quotes, offer at intrinsic.
+        const limitBasis = pricingSource === 'greeks' ? currentSpreadValue : intrinsic;
+        const closeLimit = Math.max(0.01, Math.round(limitBasis * 0.95 * 100) / 100); // 5% below estimate
         try {
           // Sell-to-close Bear Put: SELL the long leg (higher put), BUY back the short leg (lower put)
           const closeResult = await placeVerticalSpreadOrder({
@@ -667,16 +739,14 @@ export async function manageBearPutPositions(): Promise<void> {
           });
           ibCloseOrderId = closeResult.orderId;
           console.log(`[Bear Put Manager] IB sell-to-close dispatched for ${pos.ticker} (order #${ibCloseOrderId})`);
-
-          // Pre-stamp ib_close_order_id so trigger can match fill events
-          await sb.from('paper_trades').update({
-            ib_close_order_id: String(ibCloseOrderId),
-            // Intended reason, kept so finalizeSpreadClose() can record why it closed.
-            close_reason: closeReason,
-          }).eq('id', pos.id);
         } catch (ibErr) {
           console.warn(`[Bear Put Manager] IB sell-to-close FAILED for ${pos.ticker}: ${ibErr instanceof Error ? ibErr.message : ibErr}`);
         }
+      }
+
+      if (ibCloseOrderId) {
+        // Pre-stamp ib_close_order_id so the finalizer can match fill events
+        await stampCloseOrder(pos, ibCloseOrderId, closeReason, '[Bear Put Manager]');
       }
 
       if (!ibCloseOrderId) {
@@ -691,24 +761,15 @@ export async function manageBearPutPositions(): Promise<void> {
             metadata: { closeReason, pnl: pnlTotal, dte },
           });
         } else {
-          // IB disconnected — record estimated close
-          await recordTradeClose({
-            tradeId: pos.id,
-            closePrice: currentSpreadValue,
-            closeReason,
-            status: 'CLOSED',
-            accountType: 'paper',
-            overridePnl: pnlTotal,
-            overridePnlPct: debitPaid > 0 ? (pnlTotal / (debitPaid * 100 * contracts)) * 100 : 0,
-            overridePnlSource: 'estimated',
-          });
+          // IB disconnected — the spread is still open at IB. Leave the row unchanged and retry.
+          console.warn(`[Bear Put Manager] ${pos.ticker} — close trigger ${closeReason} but IB disconnected, leaving position open for retry`);
           await createAutoTradeEvent({
             ticker: pos.ticker,
             mode: 'CREDIT_SPREAD',
             event_type: 'warning',
-            action: 'closed',
-            message: `Bear Put ${longStrike}/${shortStrike} ${closeReason} — IB disconnected, estimated close P&L $${pnlTotal.toFixed(0)}`,
-            metadata: { closeReason, pnl: pnlTotal, dte, pricingSource },
+            action: 'skipped',
+            message: `Bear Put ${longStrike}/${shortStrike} ${closeReason} triggered but IB disconnected — no order placed, retrying next cycle (est P&L $${pnlTotal.toFixed(0)})`,
+            metadata: { closeReason, estimatedPnl: pnlTotal, dte, pricingSource },
           });
         }
         continue;

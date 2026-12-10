@@ -133,6 +133,202 @@ export async function getWheelExposure(): Promise<WheelExposure> {
   return { total, byTicker, lots };
 }
 
+// ── Pure helpers (time, settlement, sizing) — unit-tested in __tests__/wheel.test.ts ──
+
+const ET_PARTS = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', weekday: 'short', hourCycle: 'h23',
+});
+const WEEKDAYS: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+
+export function etParts(now: Date = new Date()): { ymd: string; minutes: number; weekday: number } {
+  const p: Record<string, string> = {};
+  for (const part of ET_PARTS.formatToParts(now)) p[part.type] = part.value;
+  return {
+    ymd: `${p.year}-${p.month}-${p.day}`,
+    minutes: Number(p.hour) * 60 + Number(p.minute),
+    weekday: WEEKDAYS[p.weekday] ?? 0,
+  };
+}
+
+/** Regular trading hours: weekdays 9:30–16:00 ET (exchange holidays not modelled). */
+export function isRth(now: Date = new Date()): boolean {
+  const { minutes, weekday } = etParts(now);
+  return weekday >= 1 && weekday <= 5 && minutes >= 9 * 60 + 30 && minutes < 16 * 60;
+}
+
+/** Accepts YYYY-MM-DD, an ISO timestamp, or YYYYMMDD. */
+function toYmd(expiry: string): string {
+  const s = String(expiry);
+  return /^\d{8}$/.test(s) ? `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}` : s.slice(0, 10);
+}
+
+function ymdUtcMs(ymd: string): number {
+  return Date.parse(`${ymd}T00:00:00Z`);
+}
+
+export function addDaysYmd(ymd: string, days: number): string {
+  return new Date(ymdUtcMs(ymd) + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+/** Calendar days from today's ET date to the expiry date: 0 on expiry day, negative after. */
+export function etDaysUntil(expiry: string, now: Date = new Date()): number {
+  return Math.round((ymdUtcMs(toYmd(expiry)) - ymdUtcMs(etParts(now).ymd)) / 86_400_000);
+}
+
+/** Equity options are settled only from 16:15 ET on expiry day (or any time after it). */
+export function canSettleExpiry(expiry: string, now: Date = new Date()): boolean {
+  const d = etDaysUntil(expiry, now);
+  return d < 0 || (d === 0 && etParts(now).minutes >= 16 * 60 + 15);
+}
+
+export const PENDING_BTC_STALE_MS = 30 * 60 * 1000;
+
+/** Unknown placement time counts as stale (BTCs stamped before btc_placed_at existed). */
+export function isPendingBtcStale(placedAt: string | null | undefined, now: Date = new Date(), maxAgeMs = PENDING_BTC_STALE_MS): boolean {
+  if (!placedAt) return true;
+  const t = Date.parse(placedAt);
+  return !Number.isFinite(t) || now.getTime() - t >= maxAgeMs;
+}
+
+export interface IbTickerHoldings {
+  shares: number;
+  avgCost: number;
+  /** Short option contracts of either right — PositionData carries no put/call flag. */
+  shortOptContracts: number;
+}
+
+/** Null when IB returned no positions at all (a timed-out read looks the same as flat). */
+export function ibHoldingsFor(
+  positions: ReadonlyArray<{ symbol: string; secType: string; position: number; avgCost: number }>,
+  ticker: string,
+): IbTickerHoldings | null {
+  if (positions.length === 0) return null;
+  const sym = ticker.toUpperCase();
+  let shares = 0;
+  let avgCost = 0;
+  let shortOptContracts = 0;
+  for (const p of positions) {
+    if (p.symbol.toUpperCase() !== sym) continue;
+    if (p.secType === 'STK' && p.position > 0) { shares += p.position; avgCost = p.avgCost; }
+    if (p.secType === 'OPT' && p.position < 0) shortOptContracts += Math.abs(p.position);
+  }
+  return { shares, avgCost, shortOptContracts };
+}
+
+/**
+ * Contracts of covered call the IB shares can still back. Any short option on the ticker
+ * beyond the short puts we track is assumed to be a call already written against the shares.
+ */
+export function coveredCallCapacity(h: IbTickerHoldings, trackedShortPuts: number): number {
+  const untrackedShort = Math.max(0, h.shortOptContracts - trackedShortPuts);
+  return Math.max(0, Math.floor(h.shares / 100) - untrackedShort);
+}
+
+/** Early assignment: the put has left IB (short count dropped by `contracts`) and the shares are there. */
+export function isPutAssignmentConfirmed(h: IbTickerHoldings, contracts: number, trackedShortPuts: number): boolean {
+  return h.shares >= 100 * contracts && h.shortOptContracts <= trackedShortPuts - contracts;
+}
+
+export type ShortOptionSettlement = 'exercised' | 'expired' | 'defer';
+
+/**
+ * Settle a short put (assigned?) or covered call (called away?) once the expiry window is open.
+ * Price decides ITM/OTM; IB share delivery confirms the exercise. On expiry evening IB hasn't
+ * processed assignments yet, so an ITM option without delivery waits for the next cycle.
+ */
+export function settleShortOption(i: {
+  right: 'P' | 'C';
+  strike: number;
+  contracts: number;
+  expiryClose: number | null;
+  ib: IbTickerHoldings | null;
+  daysPastExpiry: number;
+}): ShortOptionSettlement {
+  const lot = 100 * i.contracts;
+  const delivered = (h: IbTickerHoldings) => (i.right === 'P' ? h.shares >= lot : h.shares < lot);
+  if (i.expiryClose === null) {
+    if (i.daysPastExpiry < 3 || !i.ib) return 'defer';
+    if (i.ib.shortOptContracts > 0) return 'defer';
+    return delivered(i.ib) ? 'exercised' : 'expired';
+  }
+  const itm = i.right === 'P' ? i.expiryClose < i.strike : i.expiryClose > i.strike;
+  if (!itm) return 'expired';
+  if (!i.ib || delivered(i.ib)) return 'exercised';
+  if (i.daysPastExpiry < 1) return 'defer';
+  return i.ib.shortOptContracts > 0 ? 'exercised' : 'expired';
+}
+
+/** Covered call assigned: premium kept plus the share gain/loss from basis to strike. */
+export function calledAwayPnl(premium: number, strike: number, shareBasis: number, contracts: number): number {
+  return (premium + (strike - shareBasis)) * 100 * contracts;
+}
+
+/** Real premium on a put row: the IB fill (trigger-maintained fill_price) beats the limit we sent. */
+export function settledPutPremium(row: {
+  fill_price: number | null;
+  option_premium: number | null;
+  option_strike: number;
+  ib_order_id: number | string | null;
+}): number {
+  const f = row.fill_price;
+  if (row.ib_order_id != null && f != null && f > 0 && f < row.option_strike) return f;
+  return row.option_premium ?? 0;
+}
+
+export const WINNER_21DTE_MIN_CAPTURE = 0.25;
+
+export function shouldCloseWinnerAt21(pnl: number, premiumDollars: number): boolean {
+  return premiumDollars > 0 && pnl >= premiumDollars * WINNER_21DTE_MIN_CAPTURE;
+}
+
+/** 0 = the reduced size is under one contract → skip the ticket. */
+export function bearModeContracts(contracts: number, factor: number): number {
+  return Math.floor(contracts * factor);
+}
+
+/** (ask − bid) / mid; null when there is no two-sided market. */
+export function liquiditySpreadPct(bid: number, ask: number): number | null {
+  const mid = (bid + ask) / 2;
+  return mid > 0 && ask >= bid ? (ask - bid) / mid : null;
+}
+
+export function isOrderTimeoutError(message: string): boolean {
+  return /timed out/i.test(message);
+}
+
+export const EARNINGS_LOOKAHEAD_DAYS = 60;
+
+/** Next earnings date on/after today (ET) for `ticker` from a Finnhub earningsCalendar. */
+export function nextEarningsYmd(
+  entries: ReadonlyArray<{ date?: string; symbol?: string }>,
+  ticker: string,
+  todayYmd: string,
+): string | null {
+  const sym = ticker.toUpperCase();
+  const dates = entries
+    .filter(e => e.date && (!e.symbol || e.symbol.toUpperCase() === sym))
+    .map(e => e.date!.slice(0, 10))
+    .filter(d => d >= todayYmd)
+    .sort();
+  return dates[0] ?? null;
+}
+
+/**
+ * Finnhub needs from/to or it returns an empty calendar. Null = API failure (callers fail
+ * closed); `{ ymd: null }` = no earnings in the next EARNINGS_LOOKAHEAD_DAYS.
+ */
+export async function fetchNextEarnings(ticker: string, now: Date = new Date()): Promise<{ ymd: string | null } | null> {
+  const from = etParts(now).ymd;
+  const to = addDaysYmd(from, EARNINGS_LOOKAHEAD_DAYS);
+  const data = await finnhubFetch<{ earningsCalendar?: Array<{ date?: string; symbol?: string }> }>(
+    `https://finnhub.io/api/v1/calendar/earnings?symbol=${ticker}&from=${from}&to=${to}&token=${FINNHUB_KEY}`,
+  );
+  if (!data) return null;
+  return { ymd: nextEarningsYmd(data.earningsCalendar ?? [], ticker, from) };
+}
+
 /** Unrealized P&L on assigned wheel shares at live prices; null if any quote is missing. */
 export async function getWheelSharesUnrealized(lots: WheelShareLot[]): Promise<number | null> {
   let total = 0;

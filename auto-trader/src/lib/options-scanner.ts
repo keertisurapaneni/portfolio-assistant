@@ -43,6 +43,7 @@ import { getFundamentalGrade } from './fundamental-grader.js';
 import { finnhubFetch, FINNHUB_KEY } from './finnhub.js';
 import {
   WHEEL_PUT_UNIVERSE, WHEEL_ETFS, WHEEL_DEFAULT_TIER, WHEEL_MAX_EXPOSURE_PCT, getWheelExposure, perNameCap,
+  isRth, etParts, etDaysUntil, bearModeContracts, liquiditySpreadPct, fetchNextEarnings,
 } from './wheel-policy.js';
 
 // ── Constants ────────────────────────────────────────────
@@ -275,18 +276,6 @@ async function getMACD(ticker: string): Promise<{ bullish: boolean; histogram: n
   return { bullish, histogram, histPrev };
 }
 
-async function getEarningsDate(ticker: string): Promise<Date | null> {
-  const data = await finnhubFetch<{ earningsCalendar?: Array<{ date?: string }> }>(
-    `https://finnhub.io/api/v1/calendar/earnings?symbol=${ticker}&token=${FINNHUB_KEY}`
-  );
-  const entries = data?.earningsCalendar ?? [];
-  const future = entries
-    .map(e => e.date ? new Date(e.date) : null)
-    .filter((d): d is Date => d !== null && d > new Date())
-    .sort((a, b) => a.getTime() - b.getTime());
-  return future[0] ?? null;
-}
-
 /** Finnhub's VIX quote is all zeros without a CFD-index subscription, so read ^VIX from Yahoo. */
 async function getVix(): Promise<number> {
   const bars = await fetchDailyBars('^VIX', '5d');
@@ -305,20 +294,9 @@ async function getSpySma200(): Promise<{ price: number; sma200: number } | null>
 
 // ── Market Hours ─────────────────────────────────────────
 
-/** Returns true if we're past the first 30-min volatility window (after 10:00 AM ET). */
-function isPastOpeningWindow(): boolean {
-  const now = new Date();
-  // ET offset: UTC-5 (EST) or UTC-4 (EDT)
-  const etOffset = isDST(now) ? -4 : -5;
-  const etHour = (now.getUTCHours() + etOffset + 24) % 24;
-  const etMin = now.getUTCMinutes();
-  return etHour > 10 || (etHour === 10 && etMin >= 0);
-}
-
-function isDST(date: Date): boolean {
-  const jan = new Date(date.getFullYear(), 0, 1).getTimezoneOffset();
-  const jul = new Date(date.getFullYear(), 6, 1).getTimezoneOffset();
-  return date.getTimezoneOffset() < Math.max(jan, jul);
+/** 10:00–16:00 ET on weekdays: past the first 30-min volatility window, before the close. */
+export function isPastOpeningWindow(now: Date = new Date()): boolean {
+  return isRth(now) && etParts(now).minutes >= 10 * 60;
 }
 
 // ── Stock Trend ───────────────────────────────────────────
@@ -481,18 +459,19 @@ async function getStockSector(ticker: string): Promise<string> {
 // ── Earnings Date Daily Cache ─────────────────────────────
 // Keyed by ticker, reset once per calendar day. Avoids re-fetching earnings
 // on the 1:30 PM re-scan (105 tickers × 1 call each = 105 saved Finnhub hits).
+// API failures are not cached so the next scan retries.
 let earningsCacheDate = '';
-const earningsCache = new Map<string, Date | null>();
+const earningsCache = new Map<string, { ymd: string | null }>();
 
-async function getEarningsDateCached(ticker: string): Promise<Date | null> {
-  const today = new Date().toISOString().slice(0, 10);
+async function getEarningsDateCached(ticker: string): Promise<{ ymd: string | null } | null> {
+  const today = etParts().ymd;
   if (earningsCacheDate !== today) {
     earningsCacheDate = today;
     earningsCache.clear();
   }
   if (earningsCache.has(ticker)) return earningsCache.get(ticker)!;
-  const result = await getEarningsDate(ticker);
-  earningsCache.set(ticker, result);
+  const result = await fetchNextEarnings(ticker);
+  if (result) earningsCache.set(ticker, result);
   return result;
 }
 
@@ -521,10 +500,6 @@ function formatExpiry(yyyymmdd: string): string {
   const m = parseInt(yyyymmdd.slice(4, 6), 10) - 1;
   const d = parseInt(yyyymmdd.slice(6, 8), 10);
   return `${months[m]} ${d}`;
-}
-
-function daysUntil(date: Date): number {
-  return Math.ceil((date.getTime() - Date.now()) / (1000 * 60 * 60 * 24));
 }
 
 function daysToExpiryFromStr(yyyymmdd: string): number {
@@ -588,11 +563,12 @@ async function getIvRank(ticker: string, currentIv: number): Promise<number | nu
 
 // ── Build Scan Context ───────────────────────────────────
 
+/** Null when SPY daily bars are unavailable — the bull/bear regime can't be determined. */
 async function buildScanContext(
   freeCapital: number,
   minIvRank: number,
   deltaTarget: number,
-): Promise<ScanContext> {
+): Promise<ScanContext | null> {
   const sb = getSupabase();
   const [spyData, vix, openPositions] = await Promise.all([
     getSpySma200(),
@@ -602,6 +578,7 @@ async function buildScanContext(
       .eq('mode', 'OPTIONS_PUT')
       .in('status', [...ACTIVE_STATUSES]),
   ]);
+  if (!spyData) return null;
 
   const sectorByTicker = new Map<string, string>();
   const openCountBySector = new Map<string, number>();
@@ -624,7 +601,7 @@ async function buildScanContext(
     }
   }
 
-  const spyAboveSma200 = spyData ? spyData.price > spyData.sma200 : true;
+  const spyAboveSma200 = spyData.price > spyData.sma200;
   const openTrades = (openPositions.data ?? []).filter(p => p.mode === 'OPTIONS_PUT');
 
   return {
@@ -773,8 +750,10 @@ async function checkStock(
   }
 
   // Check 4: Earnings blackout — use daily cache to avoid re-fetching on 1:30 PM re-scan
-  const earningsDate = await getEarningsDateCached(ticker);
-  const daysToEarnings = earningsDate ? daysUntil(earningsDate) : 999;
+  const earnings = await getEarningsDateCached(ticker);
+  if (!earnings) return { ticker, skipped: true, reason: 'earnings_data_unavailable' };
+  const earningsYmd = earnings.ymd;
+  const daysToEarnings = earningsYmd ? etDaysUntil(earningsYmd) : 999;
   checks.earningsBlackout = daysToEarnings > EARNINGS_BLACKOUT_DAYS;
   if (daysToEarnings <= EARNINGS_BLACKOUT_DAYS) return { ticker, skipped: true, reason: `earnings_in_${daysToEarnings}d` };
 
@@ -955,12 +934,10 @@ async function checkStock(
   }
   if (crowdedWeeks.size > 0) expiryConstraints.avoidWeeks = crowdedWeeks;
 
-  if (earningsDate) {
-    const ey = earningsDate.getFullYear();
-    const em = String(earningsDate.getMonth() + 1).padStart(2, '0');
-    const ed = String(earningsDate.getDate()).padStart(2, '0');
-    expiryConstraints.earningsBefore = `${ey}${em}${ed}`;
-    checks.earningsThroughExpiry = `earnings_${ey}${em}${ed}_constraining_expiry`;
+  if (earningsYmd) {
+    const ymd = earningsYmd.replace(/-/g, '');
+    expiryConstraints.earningsBefore = ymd;
+    checks.earningsThroughExpiry = `earnings_${ymd}_constraining_expiry`;
   }
 
   const chain = await getOptionsChain(
@@ -1001,9 +978,9 @@ async function checkStock(
   }
 
 
-  // Check 6.5: Liquidity — bid-ask spread must be < 30% of mid
-  const spread = put.ask - put.bid;
-  const spreadPct = put.mid > 0 ? spread / put.mid : 1;
+  // Check 6.5: Liquidity — bid-ask spread must be < 30% of the raw mid (put.mid has a
+  // −$0.05 haircut that inflates the ratio on cheap contracts).
+  const spreadPct = liquiditySpreadPct(put.bid, put.ask) ?? 1;
   checks.liquidity = `spread:${(spreadPct * 100).toFixed(0)}%_bid:${put.bid.toFixed(2)}_ask:${put.ask.toFixed(2)}`;
   if (spreadPct > MAX_SPREAD_PCT) {
     return { ticker, skipped: true, reason: `wide_spread:${(spreadPct * 100).toFixed(0)}pct` };
@@ -1030,13 +1007,11 @@ async function checkStock(
   checks.premiumYield = `${(monthlyYield * 100).toFixed(2)}%_need_${(yieldFloor * 100).toFixed(1)}%${isIndexEtf ? '_index_etf' : ''}`;
   if (monthlyYield < yieldFloor) return { ticker, skipped: true, reason: `low_premium_${(monthlyYield * 100).toFixed(2)}pct` };
 
-  // Check 8: Capital sufficiency (bear mode uses 50% position size)
+  // Check 8: Capital sufficiency — a cash-secured put needs the full strike × 100 per contract
+  // in every regime; bear mode halves the contract count below instead.
   const capitalRequired = put.strike * 100;
-  const effectiveCapitalRequired = ctx.bearMode
-    ? capitalRequired * BEAR_POSITION_SIZE_FACTOR
-    : capitalRequired;
-  checks.capitalSufficient = ctx.freeCapital >= effectiveCapitalRequired;
-  if (ctx.freeCapital < effectiveCapitalRequired) return { ticker, skipped: true, reason: 'insufficient_capital' };
+  checks.capitalSufficient = ctx.freeCapital >= capitalRequired;
+  if (ctx.freeCapital < capitalRequired) return { ticker, skipped: true, reason: 'insufficient_capital' };
 
   // Check 9: IV rank — per-tier override takes precedence over auto-tuned ctx.minIvRank.
   // Range-bound stocks get the lowest bar regardless of tier.
@@ -1089,10 +1064,17 @@ async function checkStock(
   //           → +1 for moderate IV spike (confirms fear premium is real, not just noise)
   const baseContracts = (put.probProfit >= 80 && (ivRank ?? 0) >= 65 && rsiBonus) ? 3
     : (put.probProfit >= 75 && (ivRank ?? 0) >= 55) ? 2 : 1;
-  const contracts = Math.min(
+  const convictionContracts = Math.min(
     tierCfg.maxContracts,
     baseContracts + (dipEntry ? 1 : 0) + (bbSignal === 'at_lower' ? 1 : 0) + (ivModerateBoost ? 1 : 0),
   );
+  const contracts = ctx.bearMode
+    ? bearModeContracts(convictionContracts, BEAR_POSITION_SIZE_FACTOR)
+    : convictionContracts;
+  checks.contracts = ctx.bearMode ? `${convictionContracts}x${BEAR_POSITION_SIZE_FACTOR}=${contracts}` : String(contracts);
+  if (contracts < 1) {
+    return { ticker, skipped: true, reason: `bear_mode_size_below_1_contract:${convictionContracts}x${BEAR_POSITION_SIZE_FACTOR}` };
+  }
 
   return {
     ticker,
@@ -1105,7 +1087,7 @@ async function checkStock(
     premium: conservativePremium,  // bid price — realistic fill
     premiumTotal: Math.round(conservativePremium * 100),
     netPrice: put.strike - conservativePremium,
-    capitalRequired: effectiveCapitalRequired,
+    capitalRequired,
     delta: put.delta,
     ivRank,
     probProfit: put.probProfit,
@@ -1134,7 +1116,23 @@ export interface OptionsScanResult {
   openPutCount: number;
 }
 
+let _scanInFlight = false;
+
+/** Scheduler cycle and the UI scan button can both call this; overlapping scans would double-book exposure. */
 export async function runOptionsScan(freeCapital = 100_000): Promise<OptionsScanResult> {
+  if (_scanInFlight) {
+    console.warn('[Options Scanner] Scan already running — skipping this request');
+    return { opportunities: [], skipped: [{ ticker: '*', reason: 'scan_already_running' }], scanDate: new Date().toISOString().slice(0, 10), spyAboveSma200: false, vix: 20, openPutCount: 0 };
+  }
+  _scanInFlight = true;
+  try {
+    return await runOptionsScanInner(freeCapital);
+  } finally {
+    _scanInFlight = false;
+  }
+}
+
+async function runOptionsScanInner(freeCapital: number): Promise<OptionsScanResult> {
   const sb = getSupabase();
   const scanDate = new Date().toISOString().slice(0, 10);
 
@@ -1171,6 +1169,19 @@ export async function runOptionsScan(freeCapital = 100_000): Promise<OptionsScan
   // Fetch auto-trade config (including auto-tuned wheel params) before building scan context
   const autoConfig = await getOptionsAutoTradeConfig();
   const ctx = await buildScanContext(freeCapital, autoConfig.minIvRank, autoConfig.deltaTarget);
+  if (!ctx) {
+    console.warn('[Options Scanner] SPY daily bars unavailable — bull/bear regime unknown, aborting scan (no new puts)');
+    createAutoTradeEvent({
+      ticker: 'SPY',
+      event_type: 'warning',
+      action: 'skipped',
+      source: 'scanner',
+      mode: 'OPTIONS_PUT',
+      message: 'Options wheel scan aborted — SPY daily bars unavailable (Yahoo), so bull/bear mode could not be determined. No new puts this scan.',
+      metadata: { reason: 'spy_data_unavailable' },
+    }).catch(() => {});
+    return { opportunities: [], skipped: [{ ticker: '*', reason: 'spy_data_unavailable' }], scanDate, spyAboveSma200: false, vix: 20, openPutCount: 0 };
+  }
   const opportunities: OptionsTradeTicket[] = [];
   const skipped: Array<{ ticker: string; reason: string }> = [];
 
@@ -1255,8 +1266,9 @@ export async function runOptionsScan(freeCapital = 100_000): Promise<OptionsScan
   opportunities.sort((a, b) => rank(a) - rank(b) || b.annualYield - a.annualYield);
 
   // Persist opportunities
+  // options_scan_results has no bear_mode column in prod — it rides in checks_passed (JSONB).
   for (const opp of opportunities) {
-    await sb.from('options_scan_results').upsert({
+    const { error } = await sb.from('options_scan_results').upsert({
       ticker: opp.ticker,
       scan_date: scanDate,
       signal: opp.signal,
@@ -1269,22 +1281,23 @@ export async function runOptionsScan(freeCapital = 100_000): Promise<OptionsScan
       prob_profit: opp.probProfit,
       capital_req: opp.capitalRequired,
       annual_yield: opp.annualYield,
-      checks_passed: opp.checksDetail,
-      bear_mode: opp.bearMode,
+      checks_passed: { ...opp.checksDetail, bearMode: opp.bearMode },
       bb_lower: opp.bbLower,
       bb_upper: opp.bbUpper,
       bb_signal: opp.bbSignal,
     }, { onConflict: 'ticker,scan_date,signal' });
+    if (error) console.warn(`[Options Scanner] options_scan_results upsert failed for ${opp.ticker}: ${error.message}`);
   }
 
   // Persist skipped tickers so the UI can explain why nothing showed up
   for (const s of skipped) {
-    await sb.from('options_scan_results').upsert({
+    const { error } = await sb.from('options_scan_results').upsert({
       ticker: s.ticker,
       scan_date: scanDate,
       signal: 'NO_SIGNAL',
       skip_reason: s.reason,
     }, { onConflict: 'ticker,scan_date,signal' });
+    if (error) console.warn(`[Options Scanner] options_scan_results upsert failed for ${s.ticker} (skip): ${error.message}`);
   }
 
   return { opportunities, skipped, scanDate, spyAboveSma200: ctx.spyAboveSma200, vix: ctx.vix, openPutCount: ctx.openPutCount };
@@ -1335,25 +1348,50 @@ export async function paperTradeOption(
   return data?.id ?? null;
 }
 
+const _autoTradeInFlight = new Set<string>();
+
 /**
  * Auto-execute a trade ticket via IB Gateway, then record it.
- * Falls back to paper-only if IB is unavailable or order fails.
+ * Nothing is recorded unless IB accepts the order: a paper-only FILLED row has no IB
+ * position behind it, and the manager would buy-to-close a put we never sold.
  */
 export async function autoTradeOption(ticket: OptionsTradeTicket): Promise<{ tradeId: string | null; ibOrderId: number | null; isLive: boolean }> {
-  if (!isConnected()) {
-    console.warn('[Options Auto-Trade] IB not connected — falling back to paper trade');
-    const tradeId = await paperTradeOption(ticket);
+  const skip = (reason: string, message: string) => {
+    console.warn(`[Options Auto-Trade] ${ticket.ticker} $${ticket.strike}P skipped — ${message}`);
     createAutoTradeEvent({
       ticker: ticket.ticker,
       event_type: 'warning',
-      action: 'executed',
+      action: 'skipped',
       source: 'scanner',
       mode: 'OPTIONS_PUT',
-      message: `Paper trade opened — IB offline. Sold ${ticket.contracts ?? 1}x $${ticket.strike}P exp ${ticket.expiry}, premium $${ticket.premium.toFixed(2)}/contract`,
-      metadata: { strike: ticket.strike, expiry: ticket.expiry, premium: ticket.premium, contracts: ticket.contracts ?? 1, paper: true },
+      message: `Skipped ${ticket.contracts ?? 1}x $${ticket.strike}P exp ${ticket.expiry} — ${message}`,
+      metadata: { strike: ticket.strike, expiry: ticket.expiry, premium: ticket.premium, contracts: ticket.contracts ?? 1, reason },
     }).catch(() => {});
-    return { tradeId, ibOrderId: null, isLive: false };
+    return { tradeId: null, ibOrderId: null, isLive: false };
+  };
+
+  if (!isConnected()) return skip('ib_offline', 'IB offline, no order placed');
+  if (!isRth()) return skip('outside_rth', 'outside regular trading hours (9:30–16:00 ET)');
+
+  const key = ticket.ticker.toUpperCase();
+  if (_autoTradeInFlight.has(key)) return skip('order_in_flight', 'another put order for this ticker is already being placed');
+  _autoTradeInFlight.add(key);
+  try {
+    const { data: active } = await getSupabase()
+      .from('paper_trades')
+      .select('id')
+      .eq('ticker', ticket.ticker)
+      .eq('mode', 'OPTIONS_PUT')
+      .in('status', [...ACTIVE_STATUSES])
+      .limit(1);
+    if (active?.length) return skip('duplicate_open_position', 'a put on this ticker is already open or pending');
+    return await placeAutoTradeOption(ticket);
+  } finally {
+    _autoTradeInFlight.delete(key);
   }
+}
+
+async function placeAutoTradeOption(ticket: OptionsTradeTicket): Promise<{ tradeId: string | null; ibOrderId: number | null; isLive: boolean }> {
 
   // Validate the contract exists in IB before placing — resolveOptionConId tries the
   // exact expiry plus ±1/±2 day offsets and omits tradingClass for maximum compatibility.
