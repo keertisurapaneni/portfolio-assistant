@@ -24,12 +24,27 @@ Three structural causes, all verified in code:
 | 2 | Assigned shares (IB cost) + open-put collateral ≤ **30%** of `portfolio_value` ($1M); per name ≤ **5%** ($50K), broad index ETFs ≤ 10%. Ticket contracts are trimmed to fit, or the ticket is skipped. | `getWheelExposure`, `runOptionsScan` |
 | 3 | Monthly breaker = booked put/call P&L (IB-backed via `ib_order_id` **or** `ib_close_order_id`) + unrealized on assigned shares. | `scheduler.ts` options scan block |
 | 4 | Credit-only rolls (removed the ≤25%-of-premium debit allowance and the 3-debit-roll limit) for puts and calls. | `evaluateAndRollPut`, `evaluateAndRollCall` |
-| 5 | Assigned shares ≤15% below IB basis: calls at/above basis (unchanged). >15% below and on the quality list: 25-delta call, basis ignored. >15% below and off the list: **sell the shares** (9:45–15:45 ET). | `ensureCoveredCallForAssignedShares`, `exitUnderwaterWheelShares` |
+| 5 | ~~ Assigned shares ≤15% below IB basis: calls at/above basis (unchanged). >15% below and on the quality list: 25-delta call, basis ignored. >15% below and off the list: **sell the shares** (9:45–15:45 ET).~~ Replaced Dec 11, see below. | `ensureCoveredCallForAssignedShares` |
 
 The universe lives in code, not `options_watchlist`: scalps, credit spreads, LEAPs and the dip
 watcher read that table, and the weekly screener auto-promotes into it.
 
-## Share-exit safety
+## Dec 11 update: confidence-based handling (owner-approved)
+
+"Confident" = on `WHEEL_PUT_UNIVERSE` (the quality list); everything else is off-list.
+
+| Case | Behavior | Where |
+|------|----------|-------|
+| Quality put going against us (stop condition, or 21-DTE deep loser) | Try a credit roll (max one attempt per position per hour). If none, **hold into assignment** — never buy back at a loss. The ≤3 DTE forced close is skipped. Logged once a day as `hold_for_assignment`. | `rollOrHoldForAssignment`, `runOptionsManageCycle` put loop |
+| Off-list put | Unchanged: credit roll where the rules allow, otherwise buy back (stop, 21-DTE deep loser, ≤3 DTE). Never assigned on purpose. No new off-list puts are sold anyway. | same |
+| Quality shares | Never sold. Covered calls only at or above IB cost basis, at any depth (the 25-delta below-basis call is gone). | `ensureCoveredCallForAssignedShares` |
+| Off-list shares ≤15% below basis | Calls at or above basis. | same |
+| Off-list shares >15% below basis | **Exit through a 25-delta call** (basis ignored); shares leave when called away. No market sale. | same |
+
+`exitUnderwaterWheelShares` (market sale) was removed. Historical `wheel_shares_sold` rows
+(NBIS, MP, Dec 8) stay and still show in the Options tab's "Shares sold" card.
+
+## Share-exit safety (historical — market sale removed Dec 11)
 
 - Off-list + >15% underwater only; IB avgCost is the basis.
 - A held covered call blocks the exit; a working call is cancelled first and the sale waits until
