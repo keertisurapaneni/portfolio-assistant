@@ -331,9 +331,19 @@ export async function hasActiveTrade(
   if (opts?.systemTradesOnly) {
     query = query.is('strategy_source', null).is('strategy_video_id', null);
   }
+  if (opts?.excludeOptions && _stockEntryBlocks.has(ticker.toUpperCase())) return true;
   const { count } = await query;
   return (count ?? 0) > 0;
 }
+
+/**
+ * Tickers where a new stock entry must not open (wheel shares held, IB/DB quantity mismatch,
+ * untracked IB stock) → reason. Refreshed by the stock position reconciler; consulted by every
+ * stock entry path through hasActiveTrade(…, { excludeOptions: true }).
+ */
+let _stockEntryBlocks = new Map<string, string>();
+export function setStockEntryBlocks(blocks: Map<string, string>): void { _stockEntryBlocks = blocks; }
+export function getStockEntryBlock(ticker: string): string | undefined { return _stockEntryBlocks.get(ticker.toUpperCase()); }
 
 /**
  * Returns true if the ticker had a closed loss within the last `lookbackDays` days.
@@ -751,14 +761,16 @@ export async function getPastTrimEvents(
 }
 
 export async function getPastLossCutEvents(
-  ticker: string
+  ticker: string,
+  sinceIso?: string,
 ): Promise<{ metadata: Record<string, unknown> }[]> {
   const sb = getSupabase();
   // Loss cut events are persisted with action='closed' (from persistEvent in scheduler).
   // Previously queried for 'executed' which never matched → dedup was silently broken.
-  // Scope to today only so positions can be re-managed on a new day if needed.
+  // Scoped to the position's lifetime (`sinceIso` = when it opened) so each tier fires once
+  // per position; without it, today only.
   const todayEt = new Date().toLocaleDateString('en-US', { timeZone: 'America/New_York' });
-  const todayStart = new Date(`${todayEt} 00:00:00 EST`).toISOString();
+  const todayStart = sinceIso ?? new Date(`${todayEt} 00:00:00 EST`).toISOString();
   const { data } = await sb
     .from('auto_trade_events')
     .select('metadata')

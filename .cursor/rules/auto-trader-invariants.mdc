@@ -86,14 +86,28 @@ If a change would violate any of these, STOP and ask the user before proceeding.
 ## 5. EOD Pipeline Order
 
 ```
-3:45 PM — softCloseDayTrades (losing + near-target)
-3:55 PM — closeAllDayTrades (hard backstop)
-4:05 PM — safety sweep (same function, catches 3:55–4:00 stragglers)
+3:55 PM — closeAllDayTrades (hard close; 12:55 PM on early-close days)
+4:05 PM — safety sweep (same function, catches 3:55–4:00 stragglers; 1:05 PM on early-close days)
 4:10 PM — reconcileIBShorts (IB position-level check, alert-only after hours)
 4:15 PM — runEndOfDayReconciliation (fill price / P&L corrections)
 ```
 
 Do not reorder these. Do not skip any. Each layer is a safety net for the one above.
+`softCloseDayTrades` (3:45 losing / near-target close) is intentionally NOT scheduled
+(user decision, Dec 10 2026) — do not wire it without asking.
+
+## 6. Stock Position Quantities
+
+- **A stock exit closes exactly its own row's quantity — never "the IB position".**
+  Tranches (swing T1/T2), day trades, long-term rows and untracked wheel shares can share one
+  IB position. Use `closeStockRows()` (scheduler.ts), which checks the ticker's open rows
+  against IB first (`planTickerExit`) and blocks with a CRITICAL alert on any mismatch.
+  (BILL Dec 1 2026: two tranches each bought the full 242 → untracked +242 long.)
+- **Row/IB mismatch blocks the ticker; untracked IB stock is closed.** `reconcileStockQuantities()`
+  runs every 15 min: mismatches block exits and entries until reconciled; untracked stock
+  (no open row, not wheel shares) is closed after a 2-run confirmation, tracking row first.
+- **Partial sells reduce the parent row's quantity** (profit-take trims, loss cuts) and resize
+  bracket children before selling, so rows always sum to what IB holds.
 
 ## How to Use This File
 

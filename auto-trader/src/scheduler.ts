@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import {
   isConnected,
   requestPositions,
+  requestOpenOrders,
   placeBracketOrder,
   placeMarketOrder,
   cancelOrder,
@@ -45,6 +46,7 @@ import {
   getActiveTrades,
   getLongTermExposureByTag,
   hasActiveTrade,
+  setStockEntryBlocks,
   hasRecentLoss,
   countRecentStopOuts,
   getTickerWinRate,
@@ -89,13 +91,14 @@ import { logLongTermPerformance } from './lib/performanceLog.js';
 import { logClosedTradePerformance } from './lib/tradePerformanceLog.js';
 import { recordTradeClose } from './lib/trade-closer.js';
 import { BreachTracker, isStopBreached, planBackstopClose } from './lib/stop-backstop.js';
+import { planTickerExit, toStockLegs, reconcileStockPositions, stockPositionMismatch } from './lib/stock-exit-plan.js';
 import { fetchDailyBars } from './lib/yahoo-finance.js';
 import { requiredWinProb } from '../../shared/swing-calibration.js';
 import { loadSwingCalibration, labelPendingSwingIdeas } from './lib/swing-idea-log.js';
 import { generateSuggestedFinds, discoverDipStocks } from './lib/discovery.js';
 import { fetchRecentDailyCandles, detectCandlePatterns } from './lib/candle-patterns.js';
 import { runOptionsScan, autoTradeOption, getOptionsAutoTradeConfig } from './lib/options-scanner.js';
-import { isEarlyCloseDay, getMarketCloseMinutesET, isMarketHoliday } from './lib/market-calendar.js';
+import { isEarlyCloseDay, getMarketCloseMinutesET, isMarketHoliday, getEtMinutes, isRegularSessionOpen } from './lib/market-calendar.js';
 
 /** Weekday jobs: skipped on NYSE holidays (no session, stale data, GTC orders would queue). */
 function tradingDayCron(expr: string, fn: () => unknown, opts?: { timezone: string }) {
@@ -652,6 +655,16 @@ export function startScheduler(): void {
   }, { timezone: 'America/New_York' });
   log('Option position reconciler: every 15 min, Mon-Fri 10 AM-3:45 PM ET');
 
+  // Stock position reconciler — untracked IB stock is closed, row/IB mismatches block the ticker.
+  tradingDayCron('*/15 9-15 * * 1-5', async () => {
+    try {
+      await reconcileStockQuantities();
+    } catch (err) {
+      console.error('[Scheduler] Stock reconciler error:', err instanceof Error ? err.message : err);
+    }
+  }, { timezone: 'America/New_York' });
+  log('Stock position reconciler: every 15 min, Mon-Fri 9:30 AM-3:45 PM ET (orders 9:45 AM to close-15m)');
+
   // Options Scalp scan — every 5 min from 9:45 AM to 1:30 PM ET.
   // Runs frequently to catch ORB retest windows (retests last only 5-10 min).
   // Internal guards in runOptionScalpScan() enforce the 9:45–1:30 PM window and
@@ -874,6 +887,12 @@ Action needed: Check the auto-trader service and restart if necessary.`,
       console.error('[Scheduler] Initial cycle failed:', err);
     });
   }, 10_000);
+  // Alert-only at startup, so the entry blocklist is populated before the first cycle trades.
+  setTimeout(() => {
+    reconcileStockQuantities({ allowOrders: false }).catch(err => {
+      console.error('[Scheduler] Startup stock reconcile failed:', err instanceof Error ? err.message : err);
+    });
+  }, 8_000);
 
   // ── Heartbeat — write to Supabase every 60s ─────────────────────────────
   // This lets the dashboard show "last seen X min ago" even when the HTTP
@@ -940,7 +959,7 @@ async function closeAllDayTrades(config: AutoTraderConfig): Promise<void> {
     for (const trade of dayTrades) {
       try {
         const closeSide = trade.signal === 'BUY' ? 'SELL' : 'BUY';
-        const qty = trade.quantity ?? 0;
+        let qty = trade.quantity ?? 0;
         if (qty <= 0) {
           log(`EOD sweep: ${trade.ticker} — quantity is 0, skipping`);
           continue;
@@ -955,21 +974,26 @@ async function closeAllDayTrades(config: AutoTraderConfig): Promise<void> {
           let alreadyFilled = false;
           if (!Number.isNaN(orderId)) {
             try {
+              // One ib_fills row per execution (exec_id + ticker) plus orderStatus rows with no
+              // exec_id — sum the executions; ticker/date scoping guards against reused order ids.
               const { getSupabase } = await import('./lib/supabase.js');
-              const { data: existingFill } = await getSupabase()
+              const { data: execs } = await getSupabase()
                 .from('ib_fills')
                 .select('fill_price, quantity')
                 .eq('order_id', orderId)
+                .eq('ticker', trade.ticker)
+                .not('exec_id', 'is', null)
+                .neq('exec_id', '')
                 .not('fill_price', 'is', null)
-                .maybeSingle();
-              if (existingFill) {
+                .gte('created_at', trade.opened_at ?? trade.created_at ?? getETDateString());
+              const rows = (execs ?? []) as { fill_price: number; quantity: number }[];
+              const filledQty = rows.reduce((s, r) => s + Math.abs(r.quantity), 0);
+              if (filledQty > 0) {
+                const vwap = rows.reduce((s, r) => s + r.fill_price * Math.abs(r.quantity), 0) / filledQty;
                 alreadyFilled = true;
-                log(`${trade.ticker}: EOD — order #${orderId} already filled in ib_fills @ $${(existingFill as { fill_price: number }).fill_price} — treating as OPEN, will close`);
-                await updatePaperTrade(trade.id, {
-                  status: 'OPEN',
-                  fill_price: (existingFill as { fill_price: number }).fill_price,
-                  quantity: (existingFill as { fill_price: number; quantity: number }).quantity,
-                }, acctType);
+                qty = Math.min(qty, Math.floor(filledQty));
+                log(`${trade.ticker}: EOD — order #${orderId} already filled ${filledQty} @ $${vwap.toFixed(2)} in ib_fills — treating as FILLED, will close ${qty}`);
+                await updatePaperTrade(trade.id, { status: 'FILLED', fill_price: vwap, quantity: qty }, acctType);
               }
             } catch { /* non-fatal — fall through to cancel */ }
           }
@@ -1245,20 +1269,17 @@ async function checkStaleDayTrades(positions: EnrichedPosition[]): Promise<void>
 
     log(`  ${trade.ticker}: stale DAY_TRADE from ${tradeDate} — attempting close`);
 
-    // Day-trade TP/SL are GTC, so they are still live in IB — cancel before closing or a later
-    // stop/target fill would oversell into an accidental short.
-    const staleConn = getConnectionForAccount('paper');
-    for (const [label, id] of [['TP', trade.ib_tp_order_id], ['SL', trade.ib_sl_order_id]] as const) {
-      if (!id) continue;
-      try { staleConn.cancelOrder(parseInt(id, 10)); log(`  ${trade.ticker}: cancelled bracket ${label} #${id}`); }
-      catch (e) { log(`  ${trade.ticker}: cancel ${label} #${id} failed: ${e instanceof Error ? e.message : 'unknown'}`); }
-    }
-
     const fillPrice = trade.fill_price ?? trade.entry_price ?? 0;
-    const isLong = trade.signal === 'BUY';
 
     // If IB position no longer exists, just mark closed in DB (position already gone)
     if (!ibPos || Math.abs(ibPos.position) === 0) {
+      // Day-trade TP/SL are GTC: cancel so they can't open a position later.
+      const staleConn = getConnectionForAccount('paper');
+      for (const [label, id] of [['TP', trade.ib_tp_order_id], ['SL', trade.ib_sl_order_id]] as const) {
+        if (!id) continue;
+        try { staleConn.cancelOrder(parseInt(id, 10)); log(`  ${trade.ticker}: cancelled bracket ${label} #${id}`); }
+        catch (e) { log(`  ${trade.ticker}: cancel ${label} #${id} failed: ${e instanceof Error ? e.message : 'unknown'}`); }
+      }
       const staleClosePrice = await getQuotePrice(trade.ticker);
       const actual = staleClosePrice ?? fillPrice;
       await recordTradeClose({
@@ -1273,39 +1294,24 @@ async function checkStaleDayTrades(positions: EnrichedPosition[]): Promise<void>
       continue;
     }
 
-    // Use the actual IB position size, not the stale paper_trade quantity.
-    // If IB held multiple accumulated lots (e.g. 3× 31 shares = 93) but the DB
-    // only tracks 31, selling only 31 would leave 62 in IB, trigger a reopen,
-    // and repeat — creating accidental shorts and orphaned fills. Confirmed: XOM
-    // on 2026-06-04 had 93 IB shares, paper_trade tracked 31, sold 31 three times,
-    // ended up short 27 shares (required a costly cover order to clean up).
-    const ibQty = Math.abs(ibPos.position);
-    const qty = ibQty > 0 ? ibQty : (trade.quantity ?? 0);
-
-    const closeSide = isLong ? 'SELL' : 'BUY';
-    if (qty <= 0) continue;
-
+    // Close exactly this row's shares, and only if the ticker's open rows match IB. Selling
+    // the whole IB position (the old XOM Jun 4 workaround) also sold other strategies' shares
+    // on the same ticker; an over-held position is now blocked and alerted instead.
     // DAY_PENNY trades can trigger IB error 2161 (regulatory price cap) with plain MKT
     // orders regardless of price (confirmed: XOS at $6.55, TGHL at $0.86). Use Adaptive
     // Algo for all penny-mode stale closes. Also keep the sub-$5 fallback for any mislabelled
     // DAY_TRADE that slips through at a low price.
     const useAdaptiveAlgo = trade.mode === 'DAY_PENNY' || fillPrice <= 5;
-    try {
-      const result = await stampAndPlaceClose(
-        getConnectionForAccount('paper'), trade.id,
-        { symbol: trade.ticker, side: closeSide, quantity: qty, useAdaptiveAlgo },
-        'paper',
-      );
-      await recordTradeClose({
-        tradeId: trade.id,
-        closePrice: result.avgFillPrice,
-        closeReason: 'stale_eod_close',
-        status: 'CLOSED',
-        orderId: result.orderId,
-        accountType: 'paper',
-      });
-      log(`  ${trade.ticker}: stale position closed via ${useAdaptiveAlgo ? 'Adaptive Algo' : 'market order'} @ $${result.avgFillPrice.toFixed(2)}`);
-    } catch (err) {
+    let closeError: unknown = null;
+    const closed = await closeStockRows({
+      source: 'stale_day_trade', ticker: trade.ticker, trades: [trade],
+      conn: getConnectionForAccount('paper'), acct: 'paper', closeReason: 'stale_eod_close', useAdaptiveAlgo,
+      onError: (_t, err) => { closeError = err; },
+    });
+    if (closed.length > 0) {
+      log(`  ${trade.ticker}: stale position closed via ${useAdaptiveAlgo ? 'Adaptive Algo' : 'market order'} @ $${closed[0].result.avgFillPrice.toFixed(2)}`);
+    } else if (closeError) {
+      const err = closeError;
       const errMsg = err instanceof Error ? err.message : 'unknown';
       log(`  ${trade.ticker}: stale close failed — ${errMsg}`);
 
@@ -1982,6 +1988,132 @@ export async function reconcileIBLongs(): Promise<{ closed: string[]; errors: st
   return { closed, errors };
 }
 
+// ── Stock Position Reconciler ─────────────────────────────────────────────────
+//
+// Every 15 min: compare each ticker's open stock rows with IB.
+//   - Untracked IB stock (no open row, not wheel shares — e.g. BILL +242 after the Dec 1
+//     double buy-back): CRITICAL alert, then closed during regular hours once confirmed on two
+//     runs ≥10 min apart with no working orders on the symbol. Tracking row first.
+//   - Rows and IB disagree (PENG: two −88 rows vs IB −88): CRITICAL alert once a day. Exits on
+//     the ticker are blocked by closeStockRows' own check; entries via the entry blocklist.
+// Startup runs alert-only (no orders).
+
+export const ORPHAN_STOCK_CLOSE_REASON = 'orphan_stock_closed';
+const STOCK_CONFIRM_AFTER_MS = 10 * 60 * 1000;
+const _untrackedStockFirstSeen = new Map<string, number>();
+const _stockMismatchAlerted = new Map<string, string>(); // ticker → ET date
+
+export async function reconcileStockQuantities(opts: { allowOrders: boolean } = { allowOrders: true }): Promise<void> {
+  if (!isConnected()) return;
+  const [positions, activeTrades, wheel] = await Promise.all([
+    requestPositions(), getActiveTrades('paper'), getWheelManagedTickers(),
+  ]);
+  const legs = toStockLegs(activeTrades);
+  const { untracked, mismatched } = reconcileStockPositions(legs, positions, wheel);
+
+  const blocks = new Map<string, string>();
+  for (const t of wheel) blocks.set(t, 'wheel shares held');
+  for (const m of mismatched) blocks.set(m.ticker, m.reason);
+  for (const u of untracked) blocks.set(u.ticker, `untracked IB position ${u.position}`);
+  setStockEntryBlocks(blocks);
+
+  const today = getETDateString();
+  for (const m of mismatched) {
+    if (_stockMismatchAlerted.get(m.ticker) === today) continue;
+    _stockMismatchAlerted.set(m.ticker, today);
+    console.error(`[StockRecon] CRITICAL: ${m.reason} — exits and entries on ${m.ticker} blocked`);
+    await persistEvent(m.ticker, 'error',
+      `CRITICAL: ${m.reason}. Automatic exits and new entries on ${m.ticker} are blocked until the rows are reconciled (IB is the source of truth).`,
+      { action: 'failed', source: 'system', metadata: { reconcile_type: 'stock_qty_mismatch', ...m } });
+  }
+
+  const liveKeys = new Set(untracked.map(u => `${u.ticker}|${u.position}`));
+  for (const k of _untrackedStockFirstSeen.keys()) if (!liveKeys.has(k)) _untrackedStockFirstSeen.delete(k);
+  if (untracked.length === 0) return;
+
+  const now = Date.now();
+  const etMins = getEtMinutes();
+  const inWindow = isRegularSessionOpen() && !isMarketHoliday()
+    && etMins >= 9 * 60 + 45 && etMins <= getMarketCloseMinutesET() - 15;
+  const workingSymbols = opts.allowOrders && inWindow
+    ? new Set((await requestOpenOrders()).map(o => o.symbol.toUpperCase()))
+    : new Set<string>();
+
+  for (const u of untracked) {
+    const key = `${u.ticker}|${u.position}`;
+    const label = `${u.ticker} ${u.position > 0 ? '+' : ''}${u.position} @ avg $${u.avgCost.toFixed(2)}`;
+    if (!_untrackedStockFirstSeen.has(key)) {
+      _untrackedStockFirstSeen.set(key, now);
+      console.error(`[StockRecon] CRITICAL: untracked IB stock ${label} — no open paper_trade; confirming next run`);
+      await persistEvent(u.ticker, 'error',
+        `CRITICAL: untracked IB stock ${label} with no open paper_trade — will be closed automatically once confirmed (next run, regular hours)`,
+        { action: 'failed', source: 'system', metadata: { reconcile_type: 'orphan_stock', ...u } });
+      continue;
+    }
+    if (!opts.allowOrders || !inWindow) continue;
+    if (now - _untrackedStockFirstSeen.get(key)! < STOCK_CONFIRM_AFTER_MS) continue;
+    if (workingSymbols.has(u.ticker)) {
+      log(`[StockRecon] Untracked ${label} — ${u.ticker} has working orders, waiting`);
+      continue;
+    }
+    await closeOrphanStock(u, label);
+    _untrackedStockFirstSeen.delete(key);
+  }
+}
+
+async function closeOrphanStock(u: { ticker: string; position: number; avgCost: number }, label: string): Promise<void> {
+  const sb = getSupabase();
+  const qty = Math.abs(u.position);
+  const side: 'BUY' | 'SELL' = u.position > 0 ? 'SELL' : 'BUY';
+  const conn = getPaperConnection();
+  const orderId = conn.getNextOrderId();
+  const { data: row, error } = await sb.from('paper_trades').insert({
+    ticker: u.ticker,
+    mode: 'SWING_TRADE',
+    signal: u.position > 0 ? 'BUY' : 'SELL',
+    status: 'FILLED',
+    quantity: qty,
+    entry_price: u.avgCost,
+    fill_price: u.avgCost,
+    position_size: u.avgCost * qty,
+    ib_close_order_id: String(orderId),
+    scanner_reason: ORPHAN_STOCK_CLOSE_REASON,
+    opened_at: new Date().toISOString(),
+    filled_at: new Date().toISOString(),
+    notes: `Untracked IB stock ${label} with no open paper_trade — closed by the stock reconciler`,
+  }).select('id').single();
+  if (error || !row) {
+    console.error(`[StockRecon] Could not record close for ${label} — not placing order: ${error?.message}`);
+    return;
+  }
+
+  try {
+    const fill = await conn.placeMarketOrder({
+      symbol: u.ticker, side, quantity: qty, preAllocatedOrderId: orderId, useAdaptiveAlgo: u.avgCost <= 5,
+    });
+    const pnl = Math.round((fill.avgFillPrice - u.avgCost) * (u.position > 0 ? qty : -qty) * 100) / 100;
+    await sb.from('paper_trades').update({
+      status: 'CLOSED', close_reason: ORPHAN_STOCK_CLOSE_REASON, closed_at: new Date().toISOString(),
+      close_price: fill.avgFillPrice, pnl,
+    }).eq('id', row.id);
+    console.warn(`[StockRecon] Closed untracked ${label}: ${side} ${qty} @ $${fill.avgFillPrice.toFixed(2)} (#${orderId}), P&L ${fmtUsdSigned(pnl)}`);
+    await persistEvent(u.ticker, 'warning',
+      `Untracked IB stock ${label} closed: ${side} ${qty} @ $${fill.avgFillPrice.toFixed(2)} (#${orderId}), P&L ${fmtUsdSigned(pnl)}`,
+      { action: 'closed', source: 'system', metadata: { reconcile_type: 'orphan_stock', orderId, pnl, ...u } });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // A timed-out market order may still fill — leave the row FILLED so the IB fill closes it.
+    if (!/timed out/i.test(msg)) {
+      await sb.from('paper_trades').update({ status: 'CANCELLED', close_reason: 'orphan_stock_close_failed' }).eq('id', row.id);
+    }
+    await persistEvent(u.ticker, 'error',
+      `CRITICAL: untracked IB stock ${label} — close order #${orderId} failed: ${msg}`,
+      { action: 'failed', source: 'system', metadata: { reconcile_type: 'orphan_stock', orderId, ...u } });
+  }
+}
+
+const fmtUsdSigned = (v: number) => `${v < 0 ? '-' : ''}$${Math.abs(v).toFixed(2)}`;
+
 // ── Daily Max-Loss Gates ───────────────────────────────────────────────────────
 //
 // Two independent gates:
@@ -2014,13 +2146,19 @@ async function isDayTradeLossGateActive(config: AutoTraderConfig): Promise<boole
   if (_dayTradeGateActive) return true;
 
   const sb       = getSupabase();
-  const { data } = await sb
+  // STOPPED / TARGET_HIT are closed trades too — counting only CLOSED let stop-outs bypass the gate.
+  const { data, error } = await sb
     .from('paper_trades')
     .select('pnl')
     .eq('mode', 'DAY_TRADE')              // internal DAY_TRADE only; DAY_PENNY has its own pennyMaxDailyLoss gate
-    .eq('status', 'CLOSED')
+    .in('status', [...CLOSED_STATUSES])
+    .or('close_reason.is.null,close_reason.neq.ib_fill_auto_created')
     .is('strategy_source', null)          // internal scanner only
     .gte('closed_at', `${todayEt}T00:00:00Z`);
+  if (error) {
+    log(`🛑 [DailyLossGate] P&L query failed (${error.message}) — blocking internal day-trade entries this cycle`);
+    return true;
+  }
 
   const sessionPnl = (data ?? []).reduce((s, t) => s + (t.pnl ?? 0), 0);
 
@@ -2049,13 +2187,18 @@ async function isInfluencerLossGateActive(config: AutoTraderConfig): Promise<boo
   if (_influencerGateActive) return true;
 
   const sb       = getSupabase();
-  const { data } = await sb
+  const { data, error } = await sb
     .from('paper_trades')
     .select('pnl')
     .in('mode', ['DAY_TRADE', 'DAY_PENNY'])
-    .eq('status', 'CLOSED')
+    .in('status', [...CLOSED_STATUSES])
+    .or('close_reason.is.null,close_reason.neq.ib_fill_auto_created')
     .not('strategy_source', 'is', null)   // influencer/external signals only
     .gte('closed_at', `${todayEt}T00:00:00Z`);
+  if (error) {
+    log(`🛑 [InfluencerLossGate] P&L query failed (${error.message}) — blocking external signals this cycle`);
+    return true;
+  }
 
   const influencerPnl = (data ?? []).reduce((s, t) => s + (t.pnl ?? 0), 0);
 
@@ -2258,6 +2401,111 @@ async function stampAndPlaceClose(
   return conn.placeMarketOrder({ ...params, preAllocatedOrderId: preId });
 }
 
+/**
+ * Tickers whose IB longs include assigned wheel shares (no stock row): an open covered call,
+ * or a put assigned in the last 180 days. Same definition reconcileIBLongs uses.
+ */
+async function getWheelManagedTickers(): Promise<Set<string>> {
+  const sb = getSupabase();
+  const assignedCutoff = new Date(Date.now() - 180 * 24 * 60 * 60 * 1000).toISOString();
+  const [{ data: openCalls, error: callErr }, { data: assignedPuts, error: putErr }] = await Promise.all([
+    sb.from('paper_trades').select('ticker').eq('mode', 'OPTIONS_CALL').in('status', ['FILLED', 'PARTIAL', 'SUBMITTED']),
+    sb.from('paper_trades').select('ticker').eq('mode', 'OPTIONS_PUT').eq('close_reason', 'assigned').gte('closed_at', assignedCutoff),
+  ]);
+  if (callErr || putErr) throw new Error(`wheel ticker lookup failed: ${(callErr ?? putErr)!.message}`);
+  return new Set([...(openCalls ?? []), ...(assignedPuts ?? [])].map((t: { ticker: string }) => t.ticker.toUpperCase()));
+}
+
+const _blockedExitAlerts = new Map<string, string>(); // ticker → ET date of last CRITICAL alert
+
+async function alertBlockedStockExit(source: string, ticker: string, reason: string, acct: AccountType): Promise<void> {
+  log(`${ticker}: [${source}] exit BLOCKED — ${reason}`);
+  const today = getETDateString();
+  if (_blockedExitAlerts.get(ticker) === today) return;
+  _blockedExitAlerts.set(ticker, today);
+  await persistEvent(ticker, 'error',
+    `CRITICAL: ${ticker} ${source} exit blocked — ${reason}. No order placed; the open rows and IB must be reconciled first.`,
+    { action: 'failed', source: 'system', metadata: { reconcile_type: 'stock_qty_mismatch', exitSource: source, reason } },
+    acct,
+  );
+}
+
+/**
+ * Close open stock rows on one ticker, each for exactly its own quantity. Blocked (CRITICAL
+ * alert, no order) if the ticker's open rows and IB disagree. Bracket children are cancelled
+ * first and the plan is re-checked against fresh IB state before any order goes out.
+ */
+async function closeStockRows(opts: {
+  source: string;
+  ticker: string;
+  trades: PaperTrade[];
+  conn: IBConnection;
+  acct: AccountType;
+  closeReason: string;
+  status?: 'CLOSED' | 'STOPPED';
+  useAdaptiveAlgo?: boolean;
+  onError?: (trade: PaperTrade, err: unknown) => void;
+}): Promise<Array<{ trade: PaperTrade; quantity: number; result: import('./ib-connection.js').MarketOrderResult }>> {
+  const { source, trades, conn, acct, closeReason } = opts;
+  const ticker = opts.ticker.toUpperCase();
+  const ids = trades.map(t => t.id);
+  const ibQty = (ps: Array<{ symbol: string; secType: string; position: number }>) =>
+    ps.find(p => p.symbol.toUpperCase() === ticker && p.secType === 'STK')?.position ?? 0;
+
+  const wheel = await getWheelManagedTickers();
+  const plan = planTickerExit(ticker, ids, toStockLegs(await getActiveTrades(acct)), ibQty(await conn.requestPositions()), wheel.has(ticker));
+  if (!plan.ok) {
+    await alertBlockedStockExit(source, ticker, plan.reason, acct);
+    return [];
+  }
+
+  let cancelled = 0;
+  for (const t of trades) {
+    for (const [label, oid] of [['TP', t.ib_tp_order_id], ['SL', t.ib_sl_order_id]] as const) {
+      if (!oid) continue;
+      try { conn.cancelOrder(parseInt(oid, 10)); cancelled++; log(`${ticker}: ${source} — cancelled bracket ${label} #${oid}`); }
+      catch (e) { log(`${ticker}: ${source} — cancel ${label} #${oid} failed: ${e instanceof Error ? e.message : 'unknown'}`); }
+    }
+  }
+  let final = plan;
+  if (cancelled > 0) {
+    await new Promise(r => setTimeout(r, 1500));
+    const fresh = await conn.requestPositions();
+    const stillOpen = (await getActiveTrades(acct)).filter(t => ids.includes(t.id) && (t.status === 'FILLED' || t.status === 'PARTIAL'));
+    if (stillOpen.length === 0) {
+      log(`${ticker}: ${source} — rows closed while cancelling brackets (a bracket filled) — nothing to do`);
+      return [];
+    }
+    const replan = planTickerExit(ticker, stillOpen.map(t => t.id), toStockLegs(await getActiveTrades(acct)), ibQty(fresh), wheel.has(ticker));
+    if (!replan.ok) {
+      await alertBlockedStockExit(source, ticker, `${replan.reason} (after cancelling brackets — position is unprotected)`, acct);
+      return [];
+    }
+    final = replan;
+  }
+
+  const out: Array<{ trade: PaperTrade; quantity: number; result: import('./ib-connection.js').MarketOrderResult }> = [];
+  for (const a of final.allocations) {
+    const trade = trades.find(t => t.id === a.legId)!;
+    try {
+      const result = await stampAndPlaceClose(conn, trade.id, { symbol: trade.ticker, side: final.side, quantity: a.quantity, useAdaptiveAlgo: opts.useAdaptiveAlgo }, acct);
+      await recordTradeClose({
+        tradeId: trade.id,
+        closePrice: result.avgFillPrice,
+        closeReason,
+        status: opts.status ?? 'CLOSED',
+        orderId: result.orderId,
+        accountType: acct,
+      });
+      out.push({ trade, quantity: a.quantity, result });
+    } catch (err) {
+      log(`${ticker}: [${acct}] ${source} close of ${a.quantity} failed — ${err instanceof Error ? err.message : 'unknown'}`);
+      opts.onError?.(trade, err);
+    }
+  }
+  return out;
+}
+
 /** Log and append to lastCycleSummary (kept for status API, max 30 lines) */
 function summaryLog(msg: string): void {
   log(msg);
@@ -2336,22 +2584,16 @@ function getETTimeString(): string {
  * Covers 2025–2026. Non-blocking on weekends — a Saturday `from` still counts 0 for that day.
  */
 function countTradingDaysSince(from: Date): number {
-  const US_HOLIDAYS = new Set([
-    '2025-01-01','2025-01-20','2025-02-17','2025-04-18','2025-05-26',
-    '2025-06-19','2025-07-04','2025-09-01','2025-11-27','2025-12-25',
-    '2026-01-01','2026-01-19','2026-02-16','2026-04-03','2026-05-25',
-    '2026-06-19','2026-07-03','2026-09-07','2026-11-26','2026-12-25',
-  ]);
   let count = 0;
   const cur = new Date(from);
-  cur.setHours(0, 0, 0, 0);
+  cur.setHours(12, 0, 0, 0);
   const now = new Date();
-  now.setHours(0, 0, 0, 0);
+  now.setHours(12, 0, 0, 0);
   while (cur < now) {
     cur.setDate(cur.getDate() + 1);
     const day = cur.getDay();
     if (day === 0 || day === 6) continue;
-    if (!US_HOLIDAYS.has(cur.toISOString().slice(0, 10))) count++;
+    if (!isMarketHoliday(cur)) count++;
   }
   return count;
 }
@@ -3991,9 +4233,7 @@ async function executeScannerTrade(
     // Volume gate: only meaningful after 10:00 AM ET — comparing sub-30-min
     // intraday volume to a full-day 10d average will always look "illiquid"
     // at the open (AAPL at 9:41 legitimately shows 0.04× daily avg).
-    const nowEtHour = ((new Date().getUTCHours() - 4 + 24) % 24);
-    const nowEtMin  = new Date().getUTCMinutes();
-    const afterTenAM = nowEtHour > 10 || (nowEtHour === 10 && nowEtMin >= 0);
+    const afterTenAM = getEtMinutes() >= 10 * 60;
     if (afterTenAM && idea.volumeVs10dAvg != null && idea.volumeVs10dAvg < 0.15) {
       log(`${ticker}: skipped — volume ${idea.volumeVs10dAvg.toFixed(2)}x avg (< 0.15x, illiquid)`);
       // Don't persist — this is a transient gate result that fires every scan cycle
@@ -7115,48 +7355,34 @@ async function checkSwingHoldExpiry(
     countTradingDaysSince(new Date(t.filled_at)) > maxDays
   );
 
-  for (const trade of stale) {
-    const ibPos = positions.find(p => p.symbol.toUpperCase() === trade.ticker.toUpperCase() && p.secType === 'STK');
+  const byTicker = new Map<string, PaperTrade[]>();
+  for (const t of stale) byTicker.set(t.ticker.toUpperCase(), [...(byTicker.get(t.ticker.toUpperCase()) ?? []), t]);
+
+  for (const [ticker, trades] of byTicker) {
+    const ibPos = positions.find(p => p.symbol.toUpperCase() === ticker && p.secType === 'STK');
     if (!ibPos || ibPos.position === 0) continue;
 
-    const qty = Math.abs(ibPos.position);
-    const side: 'BUY' | 'SELL' = ibPos.position > 0 ? 'SELL' : 'BUY';
-    const daysHeld = countTradingDaysSince(new Date(trade.filled_at!));
     const gainPct = ibPos.avgCost > 0
       ? ((ibPos.mktPrice - ibPos.avgCost) / ibPos.avgCost * 100).toFixed(1)
       : '?';
 
     for (const { connection: swingConn, accountType: swAcct } of swingConnections) {
       try {
-        // Cancel bracket TP/SL orders to prevent duplicate sells after the new close fires
-        if (trade.ib_tp_order_id) {
-          try { swingConn.cancelOrder(parseInt(trade.ib_tp_order_id, 10)); log(`${trade.ticker}: swing_expiry — cancelled bracket TP #${trade.ib_tp_order_id}`); }
-          catch (e) { log(`${trade.ticker}: swing_expiry — cancel TP #${trade.ib_tp_order_id} failed: ${e instanceof Error ? e.message : 'unknown'}`); }
-        }
-        if (trade.ib_sl_order_id) {
-          try { swingConn.cancelOrder(parseInt(trade.ib_sl_order_id, 10)); log(`${trade.ticker}: swing_expiry — cancelled bracket SL #${trade.ib_sl_order_id}`); }
-          catch (e) { log(`${trade.ticker}: swing_expiry — cancel SL #${trade.ib_sl_order_id} failed: ${e instanceof Error ? e.message : 'unknown'}`); }
-        }
-
-        const result = await stampAndPlaceClose(swingConn, trade.id, { symbol: trade.ticker, side, quantity: qty }, swAcct);
-        await recordTradeClose({
-          tradeId: trade.id,
-          closePrice: result.avgFillPrice,
-          closeReason: 'swing_expiry',
-          status: 'CLOSED',
-          orderId: result.orderId,
-          accountType: swAcct,
+        const closed = await closeStockRows({
+          source: 'swing_expiry', ticker, trades, conn: swingConn, acct: swAcct, closeReason: 'swing_expiry',
         });
-
-        log(`${trade.ticker}: SWING EXPIRY [${swAcct}] — held ${daysHeld} days, closing ${qty} shares at ${gainPct}% P&L`);
-        persistEvent(trade.ticker, 'success',
-          `${trade.ticker} swing auto-closed after ${daysHeld} days (max ${maxDays}d) — P&L ${gainPct}% — capital freed`,
-          { action: 'closed', source: 'swing_expiry', mode: 'SWING_TRADE',
-            metadata: { daysHeld, maxDays, gainPct, qty } },
-          swAcct,
-        );
+        for (const { trade, quantity: qty } of closed) {
+          const daysHeld = countTradingDaysSince(new Date(trade.filled_at!));
+          log(`${trade.ticker}: SWING EXPIRY [${swAcct}] — held ${daysHeld} days, closing ${qty} shares at ${gainPct}% P&L`);
+          persistEvent(trade.ticker, 'success',
+            `${trade.ticker} swing auto-closed after ${daysHeld} days (max ${maxDays}d) — P&L ${gainPct}% — capital freed`,
+            { action: 'closed', source: 'swing_expiry', mode: 'SWING_TRADE',
+              metadata: { daysHeld, maxDays, gainPct, qty } },
+            swAcct,
+          );
+        }
       } catch (err) {
-        log(`${trade.ticker}: [${swAcct}] Swing expiry close failed — ${err instanceof Error ? err.message : 'unknown'}`);
+        log(`${ticker}: [${swAcct}] Swing expiry close failed — ${err instanceof Error ? err.message : 'unknown'}`);
       }
     }
   }
@@ -7373,26 +7599,20 @@ async function checkLongTermAutoSell(
 
     if (!reason) continue;
 
-    const qty  = Math.abs(ibPos.position);
-    const side: 'BUY' | 'SELL' = ibPos.position > 0 ? 'SELL' : 'BUY';
-
     processedTickers.add(tickerUpper);
+    const tickerRows = longTermOpen.filter(t => t.ticker.toUpperCase() === tickerUpper);
 
     for (const { connection: ltConn, accountType: ltAcctType } of ltConnections) {
       try {
-        const result = await stampAndPlaceClose(ltConn, trade.id, { symbol: trade.ticker, side, quantity: qty }, ltAcctType);
-        const avgFillPrice = result.avgFillPrice;
+        const closed = await closeStockRows({
+          source: 'lt_auto_sell', ticker: tickerUpper, trades: tickerRows, conn: ltConn, acct: ltAcctType, closeReason: reason,
+        });
+        if (closed.length === 0) continue;
+        const qty = closed.reduce((s, c) => s + c.quantity, 0);
+        const avgFillPrice = closed.reduce((s, c) => s + c.result.avgFillPrice * c.quantity, 0) / qty;
         const fillPnlPct = ibPos.avgCost > 0
           ? ((avgFillPrice - ibPos.avgCost) / ibPos.avgCost) * 100
           : gainPct;
-        await recordTradeClose({
-          tradeId: trade.id,
-          closePrice: avgFillPrice,
-          closeReason: reason,
-          status: 'CLOSED',
-          orderId: result.orderId,
-          accountType: ltAcctType,
-        });
 
         const label = reason.startsWith('dd_profit_take') ? 'Dip Discovery profit-take'
           : reason.startsWith('dd_stop_loss')    ? 'Dip Discovery stop-loss'
@@ -7443,7 +7663,7 @@ async function makeRoomForTrade(
       const ibPos = positions.find(p => p.symbol.toUpperCase() === t.ticker.toUpperCase() && p.secType === 'STK');
       if (!ibPos || ibPos.position === 0 || ibPos.avgCost <= 0) return null;
       const gainPct = (ibPos.mktPrice - ibPos.avgCost) / ibPos.avgCost * 100;
-      const marketValue = Math.abs(ibPos.position) * ibPos.mktPrice;
+      const marketValue = (t.quantity ?? 0) * ibPos.mktPrice;
       return { trade: t, ibPos, gainPct, marketValue };
     })
     .filter((c): c is NonNullable<typeof c> => c !== null)
@@ -7452,23 +7672,12 @@ async function makeRoomForTrade(
   for (const candidate of candidates) {
     if (candidate.marketValue < neededDollars * 0.8) continue; // not worth the round-trip if too small
 
-    const qty = Math.abs(candidate.ibPos.position);
-    const side: 'BUY' | 'SELL' = candidate.ibPos.position > 0 ? 'SELL' : 'BUY';
-
     try {
-      const result = await stampAndPlaceClose(
-        getConnectionForAccount('paper'), candidate.trade.id,
-        { symbol: candidate.trade.ticker, side, quantity: qty },
-        'paper',
-      );
-      await recordTradeClose({
-        tradeId: candidate.trade.id,
-        closePrice: result.avgFillPrice,
-        closeReason: 'capital_pressure',
-        status: 'CLOSED',
-        orderId: result.orderId,
-        accountType: 'paper',
+      const closed = await closeStockRows({
+        source: 'capital_pressure', ticker: candidate.trade.ticker, trades: [candidate.trade],
+        conn: getConnectionForAccount('paper'), acct: 'paper', closeReason: 'capital_pressure',
       });
+      if (closed.length === 0) continue;
 
       log(`Capital pressure: closed ${candidate.trade.ticker} (+${candidate.gainPct.toFixed(1)}%) to free $${candidate.marketValue.toFixed(0)}`);
       persistEvent(candidate.trade.ticker, 'success',
@@ -7519,12 +7728,20 @@ async function checkProfitTakeOpportunities(
     const pastEvents = await getPastTrimEvents(trade.ticker);
     if (pastEvents.some(e => e.metadata?.tier === triggered.label)) continue;
 
-    const originalQty = trade.quantity ?? Math.abs(ibPos.position);
-    const currentQty = Math.abs(ibPos.position);
+    // Trim from this row's own shares (IB's position can include other strategies' lots).
+    const currentQty = Math.floor(trade.quantity ?? 0);
+    if (currentQty < 1) continue;
+    const originalQty = Number((trade.metadata as Record<string, unknown> | null)?.original_quantity) || currentQty;
     const minHoldQty = Math.ceil(originalQty * (config.minHoldPct / 100));
     const trimQty = Math.max(1, Math.floor(currentQty * (triggered.trimPct / 100)));
     const actualTrimQty = Math.min(trimQty, currentQty - minHoldQty);
     if (actualTrimQty < 1) continue;
+
+    const mismatch = stockPositionMismatch(trade.ticker, toStockLegs(activeTrades), ibPos.position, (await getWheelManagedTickers()).has(trade.ticker.toUpperCase()));
+    if (mismatch) {
+      await alertBlockedStockExit('profit_take', trade.ticker.toUpperCase(), mismatch, ptAcct);
+      continue;
+    }
 
     for (const { connection: ptConn, accountType: ptAcctType } of ptConnections) {
       try {
@@ -7554,6 +7771,10 @@ async function checkProfitTakeOpportunities(
           closed_at: new Date().toISOString(),
           notes: `Profit take ${triggered.label} at +${gainPct.toFixed(1)}%`,
           entry_trigger_type: 'profit_take',
+        }, ptAcctType);
+        await updatePaperTrade(trade.id, {
+          quantity: currentQty - actualTrimQty,
+          metadata: { ...((trade.metadata as Record<string, unknown> | null) ?? {}), original_quantity: originalQty },
         }, ptAcctType);
 
         trimmedTickers.add(trade.ticker.toUpperCase());
@@ -7914,46 +8135,78 @@ async function checkLossCutOpportunities(
         continue;
       }
 
-      const pastEvents = await getPastLossCutEvents(trade.ticker);
-      if (pastEvents.some(e => e.metadata?.tier === triggered.label)) continue;
+      // Each tier fires once per position: tiers already fired on this row (or, for rows from
+      // before tiers were recorded on the row, loss-cut events on the ticker since it opened)
+      // — and any tier at or above the triggered one — are skipped. (AMAT was cut daily.)
+      const rowMeta = (trade.metadata as Record<string, unknown> | null) ?? {};
+      const firedOnRow = Array.isArray(rowMeta.loss_cut_tiers) ? (rowMeta.loss_cut_tiers as string[]) : [];
+      const pastEvents = await getPastLossCutEvents(trade.ticker, trade.filled_at ?? trade.opened_at ?? trade.created_at ?? undefined);
+      const fired = new Set([...firedOnRow, ...pastEvents.map(e => String(e.metadata?.tier ?? ''))]);
+      const triggeredIdx = tiers.indexOf(triggered);
+      if (tiers.some((t, i) => i <= triggeredIdx && fired.has(t.label))) continue;
 
-      const currentQty = Math.abs(ibPos.position);
+      const currentQty = Math.floor(trade.quantity ?? 0);
+      if (currentQty < 1) continue;
       const sellQty = triggered.sellPct >= 100
         ? currentQty
-        : Math.max(1, Math.floor(currentQty * (triggered.sellPct / 100)));
-      if (sellQty < 1) continue;
+        : Math.min(currentQty, Math.max(1, Math.floor(currentQty * (triggered.sellPct / 100))));
+      const remainingQty = currentQty - sellQty;
 
       try {
-        const side = ibPos.position > 0 ? 'SELL' : 'BUY';
+        const freshPos = (await conn.requestPositions()).find(p => p.symbol.toUpperCase() === trade.ticker.toUpperCase() && p.secType === 'STK')?.position ?? 0;
+        const mismatch = stockPositionMismatch(trade.ticker, toStockLegs(await getActiveTrades(acctType)), freshPos, (await getWheelManagedTickers()).has(trade.ticker.toUpperCase()));
+        if (mismatch) {
+          await alertBlockedStockExit('loss_cut', trade.ticker.toUpperCase(), mismatch, acctType);
+          continue;
+        }
+        const side: 'BUY' | 'SELL' = trade.signal === 'SELL' ? 'BUY' : 'SELL';
+        actedTickers.add(trade.ticker.toUpperCase());
+
+        if (remainingQty === 0) {
+          const closed = await closeStockRows({
+            source: 'loss_cut', ticker: trade.ticker, trades: [trade], conn, acct: acctType,
+            closeReason: 'loss_cut', status: 'STOPPED',
+          });
+          if (closed.length > 0) {
+            const realizedLoss = sellQty * (side === 'SELL' ? ibPos.avgCost - ibPos.mktPrice : ibPos.mktPrice - ibPos.avgCost);
+            log(`${trade.ticker}: LOSS CUT ${triggered.label} [${acctType}] — sold ${sellQty} shares at -${lossPct.toFixed(1)}% ($${realizedLoss.toFixed(2)})`);
+            persistEvent(trade.ticker, 'success', `Loss cut ${triggered.label}: sold ${sellQty} shares`, {
+              action: 'closed', source: 'loss_cut', mode: trade.mode,
+              metadata: { tier: triggered.label, lossPct, sellQty, realizedLoss },
+            }, acctType);
+          }
+          continue;
+        }
+
+        // Partial cut: shrink this row's bracket children to the shares that will remain BEFORE
+        // selling, so a later stop/target fill can't sell the cut shares a second time.
+        const children = [trade.ib_tp_order_id, trade.ib_sl_order_id].filter((x): x is string => !!x).map(x => parseInt(x, 10));
+        const resized: number[] = [];
+        let resizeOk = true;
+        for (const oid of children) {
+          const r = await conn.resizeOrder(oid, remainingQty);
+          if (r === 'resized') resized.push(oid);
+          else if (r === 'failed') { resizeOk = false; break; }
+        }
+        if (!resizeOk) {
+          for (const oid of resized) await conn.resizeOrder(oid, currentQty).catch(() => 'failed');
+          await persistEvent(trade.ticker, 'error',
+            `CRITICAL: ${trade.ticker} partial loss cut ${triggered.label} skipped — could not resize bracket orders to ${remainingQty} shares; no shares sold`,
+            { action: 'failed', source: 'system', mode: trade.mode, metadata: { tier: triggered.label, children } }, acctType);
+          continue;
+        }
+
         // Pre-stamp ib_close_order_id before placing so the DB trigger can match the
         // incoming fill to this paper_trade instead of creating a ghost record.
         const result = await stampAndPlaceClose(
           conn, trade.id,
-          { symbol: trade.ticker, side: side as 'BUY' | 'SELL', quantity: sellQty },
+          { symbol: trade.ticker, side, quantity: sellQty },
           acctType,
         );
 
-        // Claim the ticker immediately so any subsequent records for the same ticker in this
-        // loop iteration are blocked by the in-memory guard above (persistEvent is fire-and-forget
-        // so the DB dedup check can't protect against within-loop duplicates).
-        actedTickers.add(trade.ticker.toUpperCase());
-
-        // Determine remaining IB quantity after this sell
-        const remainingQty = Math.max(0, Math.round(ibPos.position) - sellQty);
-
-        if (triggered.sellPct >= 100 || remainingQty === 0) {
-          // Full exit — close the original trade record
-          await recordTradeClose({
-            tradeId: trade.id,
-            closePrice: result.avgFillPrice,
-            closeReason: 'loss_cut',
-            status: 'STOPPED',
-            orderId: result.orderId,
-            accountType: acctType,
-          });
-        } else {
+        {
           // Partial loss cut — create a child CLOSED record for the sold portion only.
-          // The original record stays FILLED with reduced quantity (the remaining IB position).
+          // The original record stays FILLED with reduced quantity (its remaining shares).
           //
           // Why a child record (not mutating the original):
           //   - The Supabase trigger (section 4) uses `paper_trades.quantity` to compute fallback
@@ -7981,7 +8234,7 @@ async function checkLossCutOpportunities(
               entry_trigger_type: trade.entry_trigger_type,
               strategy_source: trade.strategy_source,
               opened_at: trade.opened_at,
-              notes: `Partial loss cut ${triggered.label}: sold ${sellQty} of ${Math.round(ibPos.position)} shares at -${lossPct.toFixed(1)}%`,
+              notes: `Partial loss cut ${triggered.label}: sold ${sellQty} of ${currentQty} shares at -${lossPct.toFixed(1)}%`,
             })
             .select('id')
             .single();
@@ -7989,7 +8242,7 @@ async function checkLossCutOpportunities(
           // 2. Close the child — recordTradeClose looks up ib_fills for realized P&L (correct
           //    sellQty), and falls back to formula with sellQty if commission report hasn't landed.
           //    positionDirection is required: the child has signal='SELL' (for Today's Activity
-          //    display) but the underlying position direction is determined by IB's position sign.
+          //    display) but the underlying position direction is the parent row's direction.
           if (child?.id) {
             await recordTradeClose({
               tradeId: child.id,
@@ -7998,20 +8251,21 @@ async function checkLossCutOpportunities(
               status: 'STOPPED',
               orderId: result.orderId,
               accountType: acctType,
-              positionDirection: ibPos.position > 0 ? 'LONG' : 'SHORT',
+              positionDirection: trade.signal === 'SELL' ? 'SHORT' : 'LONG',
             });
           } else {
             log(`${trade.ticker}: Partial loss cut child record insert failed — ib_close_order_id ${result.orderId} orphaned`);
           }
 
-          // 3. Reduce original quantity and clear ib_close_order_id (now owned by child).
+          // 3. Reduce original quantity, record the tier, clear ib_close_order_id (now owned by child).
           //    No close fields — the original is still an open FILLED position.
           await sb
             .from(tradesTable(acctType))
             .update({
               quantity: remainingQty,
               ib_close_order_id: null,
-              notes: `Partial loss cut ${triggered.label}: sold ${sellQty}, ${remainingQty} remain in IB`,
+              metadata: { ...rowMeta, loss_cut_tiers: [...firedOnRow, triggered.label] },
+              notes: `Partial loss cut ${triggered.label}: sold ${sellQty}, ${remainingQty} remain`,
             })
             .eq('id', trade.id);
         }
