@@ -44,6 +44,24 @@ watcher read that table, and the weekly screener auto-promotes into it.
 `exitUnderwaterWheelShares` (market sale) was removed. Historical `wheel_shares_sold` rows
 (NBIS, MP, Dec 8) stay and still show in the Options tab's "Shares sold" card.
 
+### Dec 11 (later): quality re-check and dollar sector cap (owner-approved)
+
+Prompted by a review against published wheel practice (assignment and below-cost holding only
+make sense while the business case holds; correlated names are one exposure).
+
+- **Daily re-check of held quality names** (`reviewHeldQualityNames`, weekdays from 9:45 ET):
+  every quality name with wheel shares or an open put/call is graded with the scanner's own
+  fundamentals check (D/F fails) and hard news red flags (SEC/DOJ, chapter 11/7, going concern,
+  delisting, FDA rejection, restatement…; soft macro flags like "tariff" don't count). Results go
+  to `wheel_quality_reviews`. **3 failed days in a row demote** the name to off-list handling
+  (no new puts, losing puts bought back, shares >15% under exit via 25-delta call); **3 passes in
+  a row restore** it. Missing data skips the day and never counts as a failure. ETFs aren't reviewed.
+- **Dollar sector cap** (`WHEEL_MAX_PER_SECTOR_PCT` = 10% of account value): assigned shares at
+  IB cost + open-put collateral per Finnhub industry. A new put is skipped or trimmed to fit.
+  Broad index ETFs (SPY/QQQ/RSP) are exempt; SMH counts as Semiconductors. The old count-based
+  limit (5 open puts per sector) stays. On Dec 11 semis were $159k (ADI, AMD, GFS), so no new
+  semis puts until that falls below $100k.
+
 ## Share-exit safety (historical — market sale removed Dec 11)
 
 - Off-list + >15% underwater only; IB avgCost is the basis.

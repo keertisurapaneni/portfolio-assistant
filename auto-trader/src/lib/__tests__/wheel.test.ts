@@ -8,6 +8,7 @@ import {
   isPutAssignmentConfirmed, settleShortOption, calledAwayPnl, settledPutPremium,
   shouldCloseWinnerAt21, bearModeContracts, liquiditySpreadPct, isOrderTimeoutError,
   nextEarningsYmd, addDaysYmd, type IbTickerHoldings,
+  isDemotedByReviews, isWheelQualityTicker, setDemotedQualityTickers, wheelSectorFor, sectorRoom,
 } from '../wheel-policy.js';
 import { isPastOpeningWindow } from '../options-scanner.js';
 
@@ -182,6 +183,37 @@ test('M: spread% = (ask − bid) / mid, not / (mid − 0.05)', () => {
   assert.ok((0.25 - 0.20) / (0.225 - 0.05) > 0.28, 'old formula inflated toward the 30% gate');
   assert.equal(liquiditySpreadPct(0, 0), null);
   assert.equal(liquiditySpreadPct(1.2, 1.0), null, 'crossed');
+});
+
+// ── Q: held quality names are re-checked; 3 straight fails demote, 3 straight passes restore ──
+test('Q: demotion needs 3 consecutive failed reviews', () => {
+  assert.equal(isDemotedByReviews([]), false);
+  assert.equal(isDemotedByReviews([false, false]), false);
+  assert.equal(isDemotedByReviews([false, true, false, false]), false, 'a pass resets the streak');
+  assert.equal(isDemotedByReviews([true, false, false, false]), true);
+});
+test('Q: restore needs 3 consecutive passes after a demotion', () => {
+  assert.equal(isDemotedByReviews([false, false, false, true, true]), true);
+  assert.equal(isDemotedByReviews([false, false, false, true, true, true]), false);
+  assert.equal(isDemotedByReviews([false, false, false, true, true, false]), true, 'a fail breaks the recovery');
+});
+test('Q: a demoted name stops counting as quality; off-list names never do', () => {
+  setDemotedQualityTickers(['orcl']);
+  assert.equal(isWheelQualityTicker('ORCL'), false);
+  assert.equal(isWheelQualityTicker('ADI'), true);
+  assert.equal(isWheelQualityTicker('AMD'), false);
+  setDemotedQualityTickers([]);
+  assert.equal(isWheelQualityTicker('ORCL'), true);
+});
+
+// ── S: dollar sector cap counts held shares + put collateral (Dec 11 live: semis $159k) ──
+test('S: sector cap blocks new semis puts at the Dec 11 exposure', () => {
+  const exp = new Map([['Semiconductors', 108_771 + 46_406 + 3_940], ['Technology', 42_441 + 29_151]]);
+  assert.ok(sectorRoom(wheelSectorFor('NVDA', 'Semiconductors'), exp, 1_000_000) < 0, 'semis over $100k');
+  near(sectorRoom(wheelSectorFor('MSFT', 'Technology'), exp, 1_000_000), 100_000 - 71_592, 'tech room');
+  assert.equal(wheelSectorFor('SMH', null), 'Semiconductors', 'SMH counts as semis');
+  assert.equal(sectorRoom(wheelSectorFor('SPY', null), exp, 1_000_000), Infinity, 'broad index ETFs exempt');
+  assert.equal(wheelSectorFor('XYZ', 'Unknown'), null, 'unknown sector exempt');
 });
 
 console.log(`\nwheel.test.ts: ${passed} passed`);

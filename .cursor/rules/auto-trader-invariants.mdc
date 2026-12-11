@@ -116,6 +116,10 @@ Do not reorder these. Do not skip any. Each layer is a safety net for the one ab
   21-DTE deep-loser or ≤3-DTE buy-backs for these names without asking.
 - **Wheel shares are never sold at market.** Quality shares get calls at or above IB cost basis
   only; off-list shares >15% below cost exit through a 25-delta call.
+- **"Quality" is re-checked daily for held names.** Always use `isWheelQualityTicker()` (it
+  honours demotions from `wheel_quality_reviews`), never `WHEEL_PUT_UNIVERSE.has()` directly for
+  management decisions.
+- **Wheel sector cap is in dollars and includes held shares** (10% of account per sector).
 
 ## How to Use This File
 
