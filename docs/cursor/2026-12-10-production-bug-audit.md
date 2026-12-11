@@ -116,7 +116,7 @@ Status key: **Done** = code written and tested locally, not deployed. **In progr
 - A daily data sanity check (IB vs DB positions, P&L and ghost rows) with Slack alerts.
 - Run the `*.test.ts` files in CI.
 - A buy-back stop for short puts, and an ask-first option for the underwater rule (proposed, not approved).
-- PENG: one of the two −88 rows has no IB shares behind it (its buy-back has no fill record). Exits and entries on PENG are blocked until the stale row is corrected (fix its status/P&L, never delete).
+- PENG: resolved Dec 11. Stale row 3156e9b2 set CLOSED (`reconciled_missing_fill`, pnl null); the Dec 4 buy-back of its 88 shares has no fill record and its price is unrecoverable.
 - `softCloseDayTrades` stays unwired (user decision Dec 10); the invariants now say so.
 - `options-chain.ts` returns mid − $0.05 as `mid` for every consumer, which biases wheel and spread profit-take and stop marks. The fix is to expose the raw mid and let callers choose; it changes pricing for wheel and spreads, so it goes in its own reviewed change.
 - Near-expiry spread closes: confirm the cancel, then re-place in the same pass.
