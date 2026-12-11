@@ -42,7 +42,9 @@ import { getFundamentalGrade } from './fundamental-grader.js';
 
 import { finnhubFetch, FINNHUB_KEY } from './finnhub.js';
 import {
-  WHEEL_PUT_UNIVERSE, WHEEL_ETFS, WHEEL_DEFAULT_TIER, WHEEL_MAX_EXPOSURE_PCT, getWheelExposure, perNameCap,
+  WHEEL_PUT_UNIVERSE, WHEEL_ETFS, WHEEL_INDEX_ETFS, WHEEL_DEFAULT_TIER, WHEEL_MAX_EXPOSURE_PCT,
+  WHEEL_MAX_PER_SECTOR_PCT, WHEEL_SECTOR_OVERRIDES, getWheelExposure, getWheelShareLots, perNameCap,
+  wheelSectorFor, sectorRoom, isWheelQualityTicker, refreshWheelQualityDemotions, getDemotedQualityTickers,
   isRth, etParts, etDaysUntil, bearModeContracts, liquiditySpreadPct, fetchNextEarnings,
 } from './wheel-policy.js';
 
@@ -454,6 +456,97 @@ async function getStockSector(ticker: string): Promise<string> {
   const sector = data?.finnhubIndustry ?? 'Unknown';
   sectorCache.set(ticker, sector);
   return sector;
+}
+
+/** Sector used by the wheel's dollar sector cap; null = exempt. */
+async function wheelSector(ticker: string): Promise<string | null> {
+  const t = ticker.toUpperCase();
+  if (WHEEL_INDEX_ETFS.has(t) || WHEEL_SECTOR_OVERRIDES[t]) return wheelSectorFor(t, null);
+  return wheelSectorFor(t, await getStockSector(t));
+}
+
+// ── Quality re-check for held names ───────────────────────
+
+let _lastQualityReviewDay = '';
+
+/**
+ * Once a day (weekdays from 9:45 ET), re-check every quality name the wheel is exposed to
+ * (assigned shares or an open put/call) against the gates a new put must pass: fundamentals
+ * D/F, or a hard news red flag. Results go to wheel_quality_reviews; repeated failures demote
+ * the name to off-list handling (isDemotedByReviews). Missing data skips the day — it never
+ * counts as a failure.
+ */
+export async function reviewHeldQualityNames(): Promise<void> {
+  const { ymd: today, minutes, weekday } = etParts();
+  if (_lastQualityReviewDay === today || weekday < 1 || weekday > 5 || minutes < 9 * 60 + 45) return;
+  const sb = getSupabase();
+  await refreshWheelQualityDemotions();
+  const before = new Set(getDemotedQualityTickers());
+
+  const [{ data: optionRows, error: rowsErr }, { data: doneRows, error: doneErr }] = await Promise.all([
+    sb.from('paper_trades').select('ticker').in('mode', ['OPTIONS_PUT', 'OPTIONS_CALL']).in('status', [...ACTIVE_STATUSES]),
+    sb.from('wheel_quality_reviews').select('ticker').eq('review_date', today),
+  ]);
+  if (rowsErr || doneErr) {
+    console.warn(`[WheelQuality] review skipped: ${(rowsErr ?? doneErr)?.message}`);
+    return;
+  }
+  let lots: Awaited<ReturnType<typeof getWheelShareLots>>;
+  try {
+    lots = await getWheelShareLots();
+  } catch (err) {
+    console.warn(`[WheelQuality] review skipped: IB positions unavailable (${err instanceof Error ? err.message : err})`);
+    return;
+  }
+  const done = new Set((doneRows ?? []).map((r: { ticker: string }) => r.ticker.toUpperCase()));
+  const held = new Set([
+    ...(optionRows ?? []).map((r: { ticker: string }) => r.ticker.toUpperCase()),
+    ...lots.map(l => l.ticker),
+  ]);
+
+  let complete = true;
+  for (const t of held) {
+    if (!WHEEL_PUT_UNIVERSE.has(t) || WHEEL_ETFS.has(t) || done.has(t)) continue;
+    const f = await getFundamentalGrade(t);
+    if (Object.keys(f.breakdown).length === 0) {
+      console.warn(`[WheelQuality] ${t}: fundamentals unavailable — no review today`);
+      complete = false;
+      continue;
+    }
+    const news = await getNewsSentiment(t);
+    const redFlag = news.redFlagFound && RED_FLAG_HARD.includes(news.redFlagReason ?? '') ? news.redFlagReason : null;
+    const passed = f.grade !== 'D' && f.grade !== 'F' && !redFlag;
+    const { error } = await sb.from('wheel_quality_reviews').upsert({
+      ticker: t, review_date: today, passed,
+      fundamental_grade: f.grade, fundamental_score: f.score, red_flag: redFlag,
+    });
+    if (error) {
+      console.warn(`[WheelQuality] ${t}: could not save review (${error.message})`);
+      complete = false;
+      continue;
+    }
+    console.log(`[WheelQuality] ${t}: ${passed ? 'pass' : 'FAIL'} — fundamentals ${f.grade}(${f.score})${redFlag ? `, red flag "${redFlag}"` : ''}`);
+  }
+  if (complete) _lastQualityReviewDay = today;
+
+  await refreshWheelQualityDemotions();
+  const after = new Set(getDemotedQualityTickers());
+  for (const t of after) {
+    if (before.has(t)) continue;
+    createAutoTradeEvent({
+      ticker: t, event_type: 'warning', action: 'proceeding', source: 'scanner', mode: 'OPTIONS_PUT',
+      message: `${t} removed from the wheel quality list after failing 3 daily reviews in a row (fundamentals or a hard news red flag). Now handled as off-list: no new puts, losing puts are bought back, and shares more than 15% below cost exit through a 25-delta call.`,
+      metadata: { reason: 'wheel_quality_demoted' },
+    }).catch(() => {});
+  }
+  for (const t of before) {
+    if (after.has(t)) continue;
+    createAutoTradeEvent({
+      ticker: t, event_type: 'info', action: 'proceeding', source: 'scanner', mode: 'OPTIONS_PUT',
+      message: `${t} restored to the wheel quality list after passing 3 daily reviews in a row.`,
+      metadata: { reason: 'wheel_quality_restored' },
+    }).catch(() => {});
+  }
 }
 
 // ── Earnings Date Daily Cache ─────────────────────────────
@@ -1142,7 +1235,10 @@ async function runOptionsScanInner(freeCapital: number): Promise<OptionsScanResu
     .from('options_watchlist')
     .select('ticker, min_price, notes, tier, is_index_etf, sector');
   const rowByTicker = new Map(((watchlistRows ?? []) as WatchlistEntry[]).map(r => [r.ticker.toUpperCase(), r]));
-  const watchlist: WatchlistEntry[] = [...WHEEL_PUT_UNIVERSE].sort().map(ticker => rowByTicker.get(ticker) ?? {
+  await refreshWheelQualityDemotions();
+  const demoted = getDemotedQualityTickers();
+  if (demoted.length) console.log(`[Options Scanner] Demoted from the quality list (no new puts): ${demoted.join(', ')}`);
+  const watchlist: WatchlistEntry[] = [...WHEEL_PUT_UNIVERSE].filter(t => isWheelQualityTicker(t)).sort().map(ticker => rowByTicker.get(ticker) ?? {
     ticker,
     min_price: null,
     notes: null,
@@ -1165,6 +1261,14 @@ async function runOptionsScanInner(freeCapital: number): Promise<OptionsScanResu
   if (exposure.total >= maxExposure) {
     return { opportunities: [], skipped: [{ ticker: '*', reason: 'wheel_exposure_cap' }], scanDate, spyAboveSma200: true, vix: 20, openPutCount: 0 };
   }
+  const sectorExposure = new Map<string, number>();
+  for (const [t, dollars] of exposure.byTicker) {
+    const sector = await wheelSector(t);
+    if (sector) sectorExposure.set(sector, (sectorExposure.get(sector) ?? 0) + dollars);
+  }
+  const sectorSummary = [...sectorExposure].sort((a, b) => b[1] - a[1])
+    .map(([s, d]) => `${s} $${(d / 1000).toFixed(0)}k`).join(', ') || 'none';
+  console.log(`[Options Scanner] Wheel sector exposure (cap $${(accountValue * WHEEL_MAX_PER_SECTOR_PCT / 1000).toFixed(0)}k each): ${sectorSummary}`);
 
   // Fetch auto-trade config (including auto-tuned wheel params) before building scan context
   const autoConfig = await getOptionsAutoTradeConfig();
@@ -1199,6 +1303,12 @@ async function runOptionsScanInner(freeCapital: number): Promise<OptionsScanResu
     const num = `[${String(i + 1).padStart(2, '0')}/${total}]`;
 
     try {
+      const entrySector = await wheelSector(entry.ticker);
+      if (sectorRoom(entrySector, sectorExposure, accountValue) <= 0) {
+        console.log(`[Options Scanner] ${num} ${entry.ticker.padEnd(5)} ✗  wheel_sector_cap (${entrySector} $${((sectorExposure.get(entrySector!) ?? 0) / 1000).toFixed(0)}k)`);
+        skipped.push({ ticker: entry.ticker, reason: `wheel_sector_cap:${entrySector}` });
+        continue;
+      }
       const result = await checkStock(
         entry.ticker,
         entry.min_price,
@@ -1212,9 +1322,11 @@ async function runOptionsScanInner(freeCapital: number): Promise<OptionsScanResu
       if (!('skipped' in result)) {
         const perContract = result.strike * 100;
         const nameRoom = perNameCap(result.ticker, accountValue) - (exposure.byTicker.get(result.ticker.toUpperCase()) ?? 0);
-        const fit = Math.floor(Math.min(nameRoom, maxExposure - exposure.total) / perContract);
+        const secRoom = sectorRoom(entrySector, sectorExposure, accountValue);
+        const fit = Math.floor(Math.min(nameRoom, maxExposure - exposure.total, secRoom) / perContract);
         if (fit < 1) {
-          const reason = nameRoom < perContract ? 'wheel_per_name_cap' : 'wheel_exposure_cap';
+          const reason = nameRoom < perContract ? 'wheel_per_name_cap'
+            : secRoom < perContract ? 'wheel_sector_cap' : 'wheel_exposure_cap';
           console.log(`[Options Scanner] ${num} ${entry.ticker.padEnd(5)} ✗  ${reason} ($${result.strike} put needs $${(perContract / 1000).toFixed(0)}k)`);
           skipped.push({ ticker: result.ticker, reason });
           await new Promise(r => setTimeout(r, 500));
@@ -1223,6 +1335,7 @@ async function runOptionsScanInner(freeCapital: number): Promise<OptionsScanResu
         if (result.contracts > fit) result.contracts = fit;
         exposure.total += perContract * result.contracts;
         exposure.byTicker.set(result.ticker.toUpperCase(), (exposure.byTicker.get(result.ticker.toUpperCase()) ?? 0) + perContract * result.contracts);
+        if (entrySector) sectorExposure.set(entrySector, (sectorExposure.get(entrySector) ?? 0) + perContract * result.contracts);
       }
 
       if ('skipped' in result) {

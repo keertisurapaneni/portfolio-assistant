@@ -97,7 +97,8 @@ import { requiredWinProb } from '../../shared/swing-calibration.js';
 import { loadSwingCalibration, labelPendingSwingIdeas } from './lib/swing-idea-log.js';
 import { generateSuggestedFinds, discoverDipStocks } from './lib/discovery.js';
 import { fetchRecentDailyCandles, detectCandlePatterns } from './lib/candle-patterns.js';
-import { runOptionsScan, autoTradeOption, getOptionsAutoTradeConfig } from './lib/options-scanner.js';
+import { runOptionsScan, autoTradeOption, getOptionsAutoTradeConfig, reviewHeldQualityNames } from './lib/options-scanner.js';
+import { refreshWheelQualityDemotions } from './lib/wheel-policy.js';
 import { isEarlyCloseDay, getMarketCloseMinutesET, isMarketHoliday, getEtMinutes, isRegularSessionOpen } from './lib/market-calendar.js';
 
 /** Weekday jobs: skipped on NYSE holidays (no session, stale data, GTC orders would queue). */
@@ -9375,6 +9376,10 @@ async function runSchedulerCycle(): Promise<void> {
       log('Options Wheel module disabled — skipping management + scan');
     } else {
     try {
+      // Quality demotions decide put buy-backs and covered-call strikes below, so load them first.
+      await reviewHeldQualityNames().catch(err =>
+        log(`[WheelQuality] review failed: ${err instanceof Error ? err.message : err}`));
+      await refreshWheelQualityDemotions().catch(() => {});
       // Self-heal: sell covered calls on any assigned wheel shares that don't
       // have one yet (e.g. shares assigned before CC automation existed, or a
       // prior cycle where IB/chain was unavailable). Fixes the ORCL-100 orphan.

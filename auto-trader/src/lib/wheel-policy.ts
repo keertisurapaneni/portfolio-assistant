@@ -34,8 +34,61 @@ export const WHEEL_ETFS = new Set([...WHEEL_INDEX_ETFS, 'SMH']);
 /** Tier for universe names that have no options_watchlist row (everything else defaults to STABLE). */
 export const WHEEL_DEFAULT_TIER: Record<string, 'STABLE' | 'GROWTH'> = { TSM: 'GROWTH', ASML: 'GROWTH' };
 
+/**
+ * A held quality name that fails this many daily reviews in a row (fundamentals D/F or a hard
+ * news red flag) is handled as off-list; it is restored after this many passes in a row.
+ */
+export const WHEEL_DEMOTE_AFTER_FAILS = 3;
+export const WHEEL_RESTORE_AFTER_PASSES = 3;
+
+/** Replays daily review results, oldest first. */
+export function isDemotedByReviews(passes: boolean[]): boolean {
+  let demoted = false;
+  let streak = 0;
+  let last: boolean | null = null;
+  for (const p of passes) {
+    streak = p === last ? streak + 1 : 1;
+    last = p;
+    if (!p && streak >= WHEEL_DEMOTE_AFTER_FAILS) demoted = true;
+    if (p && demoted && streak >= WHEEL_RESTORE_AFTER_PASSES) demoted = false;
+  }
+  return demoted;
+}
+
+const _demotedQuality = new Set<string>();
+
+export function setDemotedQualityTickers(tickers: Iterable<string>): void {
+  _demotedQuality.clear();
+  for (const t of tickers) _demotedQuality.add(t.toUpperCase());
+}
+
+export function getDemotedQualityTickers(): string[] {
+  return [..._demotedQuality];
+}
+
 export function isWheelQualityTicker(ticker: string): boolean {
-  return WHEEL_PUT_UNIVERSE.has(ticker.toUpperCase());
+  const t = ticker.toUpperCase();
+  return WHEEL_PUT_UNIVERSE.has(t) && !_demotedQuality.has(t);
+}
+
+/** Reload demotions from wheel_quality_reviews; on a read error the previous set is kept. */
+export async function refreshWheelQualityDemotions(): Promise<void> {
+  const since = addDaysYmd(etParts().ymd, -60);
+  const { data, error } = await getSupabase()
+    .from('wheel_quality_reviews')
+    .select('ticker, passed')
+    .gte('review_date', since)
+    .order('review_date', { ascending: true });
+  if (error) {
+    console.warn(`[WheelQuality] reviews unavailable (${error.message}) — keeping ${_demotedQuality.size} demotion(s)`);
+    return;
+  }
+  const byTicker = new Map<string, boolean[]>();
+  for (const r of (data ?? []) as Array<{ ticker: string; passed: boolean }>) {
+    const t = r.ticker.toUpperCase();
+    byTicker.set(t, [...(byTicker.get(t) ?? []), r.passed]);
+  }
+  setDemotedQualityTickers([...byTicker].filter(([, p]) => isDemotedByReviews(p)).map(([t]) => t));
 }
 
 /** Assigned shares (at cost) + cash backing open puts, as a share of account value. */
@@ -47,6 +100,25 @@ export const WHEEL_MAX_PER_NAME_PCT_INDEX_ETF = 0.10;
 export const WHEEL_UNDERWATER_PCT = 0.15;
 /** Exit-call delta for off-list shares that are deep underwater (basis ignored). */
 export const WHEEL_REPAIR_CALL_DELTA = 0.25;
+
+/** Per-sector cap: assigned shares (at cost) + open-put collateral, as a share of account value. */
+export const WHEEL_MAX_PER_SECTOR_PCT = 0.10;
+/** Sectors for ETFs Finnhub has no industry for. Broad index ETFs are exempt from the cap. */
+export const WHEEL_SECTOR_OVERRIDES: Record<string, string> = { SMH: 'Semiconductors' };
+
+/** Null = exempt from the sector cap (broad index ETF, or no known sector). */
+export function wheelSectorFor(ticker: string, finnhubIndustry: string | null | undefined): string | null {
+  const t = ticker.toUpperCase();
+  if (WHEEL_INDEX_ETFS.has(t)) return null;
+  const s = WHEEL_SECTOR_OVERRIDES[t] ?? finnhubIndustry;
+  return s && s !== 'Unknown' ? s : null;
+}
+
+/** Dollars left in the ticker's sector before the cap; Infinity when exempt. */
+export function sectorRoom(sector: string | null, sectorExposure: Map<string, number>, accountValue: number): number {
+  if (!sector) return Infinity;
+  return accountValue * WHEEL_MAX_PER_SECTOR_PCT - (sectorExposure.get(sector) ?? 0);
+}
 
 export function perNameCap(ticker: string, accountValue: number): number {
   return accountValue * (WHEEL_INDEX_ETFS.has(ticker.toUpperCase())
