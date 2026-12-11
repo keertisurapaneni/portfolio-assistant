@@ -94,14 +94,30 @@ Status key: **Done** = code written and tested locally, not deployed. **In progr
 - The trigger migration also treats `metadata.close_order_ids` as known close orders (scalp partials re-stamp `ib_close_order_id`).
 - Market holidays and the stock day-trade early close are handled (X7, X8).
 
+## Stock trades (day, swing, long-term) — audited Dec 10, fixed Dec 11
+
+| # | Bug | Evidence | Fix | Status |
+|---|-----|----------|-----|--------|
+| T1 | Max-hold, long-term auto-sell, capital-pressure and stale day-trade exits close the whole IB position once per tranche row. | BILL Dec 1: two tranches each bought 242 → untracked +242 long. PENG would flip to +88 on Dec 14. | `closeStockRows()`: each row closes its own quantity, after `planTickerExit` confirms the ticker's open rows match IB (wheel tickers may hold extra longs). Mismatch → no order, CRITICAL alert. Brackets cancelled, then re-checked against fresh IB state. | Done |
+| T2 | No stock quantity reconciler; untracked IB stock only logged a warning at startup. | BILL +242 with no row and no stop. PENG rows −176 vs IB −88. | `reconcileStockQuantities()` every 15 min: untracked stock is closed (CRITICAL alert, 2-run confirmation, tracking row first, `orphan_stock_closed`); mismatches alert and block exits and entries. | Done |
+| T3 | Day trades open on tickers held by other strategies (wheel shares are option rows, which `excludeOptions` skips). | NFLX day trade netted against wheel shares. | Entry blocklist in `hasActiveTrade(…, { excludeOptions })`: wheel tickers, mismatched and untracked tickers. | Done |
+| T4 | The 3:55 sweep's `.maybeSingle()` on `ib_fills` errors whenever 2+ fill rows exist, so filled entries were cancelled as never-filled; it also set an invalid `OPEN` status and closed the target qty after a partial fill. | Data shape: every fill writes 2+ rows. | Sum execution rows (ticker- and date-scoped), status FILLED, close the filled qty. | Done |
+| T5 | `requestPositions` / `requestOpenOrders` resolve a partial list on timeout, and overlapping requests share one IB event stream (a later caller gets cut off by the earlier positionEnd). | MDB, SMH, DELL closed at a quote with no fill. | Overlapping callers share one request; timeouts reject. Bracket ack refresh uses the shared request. | Done |
+| T6 | Day-trade and influencer loss gates count only CLOSED (not STOPPED / TARGET_HIT) and fail open on query errors. | Found in code. | All closed statuses, ghost rows excluded, fail closed for the cycle. | Done |
+| T7 | `placeMarketOrder` has no regular-hours guard. | Invariant 2. | Refuses outside the regular session and on holidays. | Done |
+| T8 | Profit-take trims don't reduce the parent row's quantity; the final close books P&L on shares already sold. | ASML / FAST / PGR / GE (~$4K overstated). | Trims size from the row, reduce its quantity, keep `metadata.original_quantity`. | Done (no LT rows open today, so no data patch) |
+| T9 | Loss-cut tiers reset daily and size from the whole IB position; partial cuts leave brackets sized for the full position. | AMAT cut 3 times (−$10.8K). | Tiers fire once per position (`metadata.loss_cut_tiers` + events since the position opened), sized from the row; brackets resized via `resizeOrder` before a partial sell (no sell if the resize fails). | Done |
+| T10 | `countTradingDaysSince` holiday list ends in 2026; volume gate hardcodes UTC−4. | Found in code. | Use `market-calendar.ts`. | Done |
+| T11 | Fill lookups match by order id only (`getFillPriceByOrderId`, `cancelOrphanedBracketOrders`, trigger sections 1–3/5), so reused ids can attach fills to the wrong trade. | #301602 issued twice. | Order-id floor shipped in #530 prevents new reuse. Ticker/date scoping of the remaining lookups and the trigger: open. | Open |
+| T12 | Swing pending rows promoted to FILLED on any position in the ticker; stop backstop handles longs only; external market-order signals can orphan on timeout; EOD reconcile overwrites per execution; bracket closes never write `ib_pnl`. | Found in code. | — | Open |
+
 ## Deferred / next rounds
 
-- Day-trade and swing-trade audit, using the same method.
 - A daily data sanity check (IB vs DB positions, P&L and ghost rows) with Slack alerts.
 - Run the `*.test.ts` files in CI.
 - A buy-back stop for short puts, and an ask-first option for the underwater rule (proposed, not approved).
-- PENG −88 stock short in IB: check why the stock short reconciler didn't catch it (day-trade audit).
-- `softCloseDayTrades` (the 3:45 PM soft close in the invariants) is defined but never called (day-trade audit).
+- PENG: one of the two −88 rows has no IB shares behind it (its buy-back has no fill record). Exits and entries on PENG are blocked until the stale row is corrected (fix its status/P&L, never delete).
+- `softCloseDayTrades` stays unwired (user decision Dec 10); the invariants now say so.
 - `options-chain.ts` returns mid − $0.05 as `mid` for every consumer, which biases wheel and spread profit-take and stop marks. The fix is to expose the raw mid and let callers choose; it changes pricing for wheel and spreads, so it goes in its own reviewed change.
 - Near-expiry spread closes: confirm the cancel, then re-place in the same pass.
 

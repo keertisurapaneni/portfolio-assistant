@@ -115,4 +115,5 @@ export interface PaperTrade {
   price_peak_date?: string | null;
   missing_since?: string | null;
   pnl_source?: string | null;
+  metadata?: Record<string, unknown> | null;
 }

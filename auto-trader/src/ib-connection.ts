@@ -16,6 +16,7 @@ export { LocationCode } from '@stoqey/ib';
 import { insertIbFill, updateIbFillCommission, getTodayFillPrices, getFillPriceByOrderId, getOpenOrderIdToSymbol, saveConfigPartial, createAutoTradeEvent } from './lib/supabase.js';
 import type { AccountType } from '../../shared/trade-types.js';
 import { planVertical } from './lib/vertical-geometry.js';
+import { isRegularSessionOpen, isMarketHoliday } from './lib/market-calendar.js';
 
 // ── Constants ────────────────────────────────────────────
 
@@ -227,6 +228,10 @@ export class IBConnection {
   /** Persists orderId → ticker even after the order callback resolves — used as
    *  fallback in execDetails when IB sends contract.symbol = '' */
   private _orderIdToSymbol = new Map<number, string>();
+  private _positionsInFlight: Promise<PositionData[]> | null = null;
+  private _openOrdersInFlight: Promise<OpenOrderData[]> | null = null;
+  /** Last seen contract + order per open orderId — needed to modify an order in place. */
+  private _rawOpenOrders = new Map<number, { contract: Contract; order: Order }>();
 
   private _activeRequests = 0;
   private _requestQueue: Array<() => void> = [];
@@ -980,7 +985,7 @@ export class IBConnection {
         console.log(`${this.tag} Bracket order dispatched: ${side} ${quantity}x ${symbol} entry=$${entryPrice} tp=$${takeProfit} sl=$${stopLoss} (parentId=${parentId}) — awaiting IB ack...`);
         // Force IB to emit orderStatus for all submitted orders — paper account
         // sometimes doesn't proactively push status back in degraded sessions.
-        setTimeout(() => { if (!ackResolved) this.ib?.reqAllOpenOrders(); }, 2000);
+        setTimeout(() => { if (!ackResolved) this.requestOpenOrders().catch(() => {}); }, 2000);
       } catch (err) {
         ackResolved = true;
         clearTimeout(ackTimer);
@@ -999,6 +1004,9 @@ export class IBConnection {
     }
 
     const { symbol, side, quantity, useAdaptiveAlgo, preAllocatedOrderId } = params;
+    if (!isRegularSessionOpen() || isMarketHoliday()) {
+      throw new Error(`${this.tag} Market order ${side} ${quantity}x ${symbol} refused — outside regular trading hours`);
+    }
     const contract = await this.resolveContractForOrder(symbol);
 
     return new Promise((resolve, reject) => {
@@ -1052,7 +1060,20 @@ export class IBConnection {
 
   // ── Positions ────────────────────────────────────────
 
+  /**
+   * IB answers reqPositions / reqAllOpenOrders on one shared event stream: two overlapping
+   * requests interleave, and the first End event hands the later caller a partial list
+   * (positions "missing" → rows closed at a quote with no fill). Overlapping callers share
+   * one request, and a timeout rejects instead of resolving whatever arrived.
+   */
   requestPositions(): Promise<PositionData[]> {
+    if (!this._positionsInFlight) {
+      this._positionsInFlight = this._fetchPositions().finally(() => { this._positionsInFlight = null; });
+    }
+    return this._positionsInFlight.then(ps => ps.map(p => ({ ...p })));
+  }
+
+  private _fetchPositions(): Promise<PositionData[]> {
     return new Promise((resolve, reject) => {
       if (!this.ib || !this._connected) {
         return reject(new Error(`${this.tag} Not connected to IB Gateway`));
@@ -1061,12 +1082,16 @@ export class IBConnection {
       const positions: PositionData[] = [];
       let resolved = false;
 
-      const timeout = setTimeout(() => {
-        if (!resolved) { resolved = true; resolve(positions); }
-      }, 10_000);
-
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const emitter = this.ib as any;
+
+      const timeout = setTimeout(() => {
+        if (resolved) return;
+        resolved = true;
+        emitter.off(EventName.position, posHandler);
+        emitter.off(EventName.positionEnd, endHandler);
+        reject(new Error(`${this.tag} reqPositions timed out after 10s (${positions.length} received, no positionEnd) — snapshot incomplete`));
+      }, 10_000);
 
       const posHandler = (account: string, contract: Contract, pos: number, avgCost: number) => {
         if (resolved) return;
@@ -1103,23 +1128,37 @@ export class IBConnection {
   // ── Open Orders ──────────────────────────────────────
 
   requestOpenOrders(): Promise<OpenOrderData[]> {
+    if (!this._openOrdersInFlight) {
+      this._openOrdersInFlight = this._fetchOpenOrders().finally(() => { this._openOrdersInFlight = null; });
+    }
+    return this._openOrdersInFlight.then(os => os.map(o => ({ ...o })));
+  }
+
+  private _fetchOpenOrders(): Promise<OpenOrderData[]> {
     return new Promise((resolve, reject) => {
       if (!this.ib || !this._connected) {
         return reject(new Error(`${this.tag} Not connected to IB Gateway`));
       }
 
       const orders: OpenOrderData[] = [];
+      const raw = new Map<number, { contract: Contract; order: Order }>();
       let resolved = false;
-
-      const timeout = setTimeout(() => {
-        if (!resolved) { resolved = true; resolve(orders); }
-      }, 10_000);
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const emitter = this.ib as any;
 
+      const timeout = setTimeout(() => {
+        if (resolved) return;
+        resolved = true;
+        emitter.off(EventName.openOrder, orderHandler);
+        emitter.off(EventName.openOrderEnd, endHandler);
+        reject(new Error(`${this.tag} reqAllOpenOrders timed out after 10s (${orders.length} received, no openOrderEnd) — snapshot incomplete`));
+      }, 10_000);
+
       const orderHandler = (orderId: number, contract: Contract, order: Order, orderState: { status?: string }) => {
         if (resolved) return;
+        if (orders.some(o => o.orderId === orderId)) return;
+        raw.set(orderId, { contract, order });
         orders.push({
           orderId,
           symbol: contract.symbol ?? '',
@@ -1139,6 +1178,7 @@ export class IBConnection {
         clearTimeout(timeout);
         emitter.off(EventName.openOrder, orderHandler);
         emitter.off(EventName.openOrderEnd, endHandler);
+        this._rawOpenOrders = raw;
         resolve(orders);
       };
 
@@ -1146,6 +1186,22 @@ export class IBConnection {
       emitter.on(EventName.openOrderEnd, endHandler);
       this.ib.reqAllOpenOrders();
     });
+  }
+
+  /**
+   * Change a working order's quantity in place (re-sending the same orderId is an IB modify,
+   * so price, OCA group and parent link are kept). 'resized' only once IB reports the new
+   * quantity on a fresh open-orders snapshot; 'not_open' when the order isn't working.
+   */
+  async resizeOrder(orderId: number, quantity: number): Promise<'resized' | 'not_open' | 'failed'> {
+    if (!this.ib || !this._connected) throw new Error(`${this.tag} Not connected to IB Gateway`);
+    await this.requestOpenOrders();
+    const raw = this._rawOpenOrders.get(orderId);
+    if (!raw) return 'not_open';
+    this.ib.placeOrder(orderId, raw.contract, { ...raw.order, totalQuantity: quantity, transmit: true });
+    await new Promise(r => setTimeout(r, 2_000));
+    const live = (await this.requestOpenOrders()).find(o => o.orderId === orderId);
+    return live != null && live.totalQuantity === quantity ? 'resized' : 'failed';
   }
 
   // ── Options Order ────────────────────────────────────

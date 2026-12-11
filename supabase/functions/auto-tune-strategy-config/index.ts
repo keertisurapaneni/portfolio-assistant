@@ -156,7 +156,7 @@ Deno.serve(async (req) => {
       .from('paper_trades')
       .select('id, mode, pnl, pnl_percent, fill_price, strategy_video_id, notes, status, closed_at')
       .in('status', [...CLOSED_STATUSES])
-      .or('close_reason.is.null,close_reason.neq.ib_fill_auto_created')
+      .or('close_reason.is.null,close_reason.not.in.(ib_fill_auto_created,orphan_stock_closed)')
       .not('fill_price', 'is', null)
       .not('closed_at', 'is', null)
       .gte('closed_at', since.toISOString())
