@@ -986,7 +986,7 @@ async function closeAllDayTrades(config: AutoTraderConfig): Promise<void> {
                 .not('exec_id', 'is', null)
                 .neq('exec_id', '')
                 .not('fill_price', 'is', null)
-                .gte('created_at', trade.opened_at ?? trade.created_at ?? getETDateString());
+                .gte('created_at', new Date(Date.parse(trade.opened_at ?? trade.created_at ?? getETDateString()) - FILL_BEFORE_ROW_GRACE_MS).toISOString());
               const rows = (execs ?? []) as { fill_price: number; quantity: number }[];
               const filledQty = rows.reduce((s, r) => s + Math.abs(r.quantity), 0);
               if (filledQty > 0) {
@@ -2001,14 +2001,64 @@ export async function reconcileIBLongs(): Promise<{ closed: string[]; errors: st
 
 export const ORPHAN_STOCK_CLOSE_REASON = 'orphan_stock_closed';
 const STOCK_CONFIRM_AFTER_MS = 10 * 60 * 1000;
+/** Entry executions up to this long before the row's opened_at still belong to it. */
+const FILL_BEFORE_ROW_GRACE_MS = 15 * 60 * 1000;
 const _untrackedStockFirstSeen = new Map<string, number>();
 const _stockMismatchAlerted = new Map<string, string>(); // ticker → ET date
 
+/**
+ * An entry can fill before its paper_trade row is inserted (marketable bracket parents: CRM/QQQ
+ * Dec 11 filled ~0.2s before the insert), so the ib_fills trigger never matched the row and it
+ * stayed SUBMITTED. Promote SUBMITTED stock rows whose own entry order has executions in
+ * ib_fills. Executions count from FILL_BEFORE_ROW_GRACE_MS before the row opened.
+ */
+async function promoteFilledEntryRows(trades: PaperTrade[], acct: 'paper' | 'live'): Promise<number> {
+  const pending = trades.filter(t => {
+    const row = t as PaperTrade & { option_strike?: number | null; spread_type?: string | null };
+    return row.status === 'SUBMITTED' && !!row.ib_order_id
+      && !row.mode.startsWith('OPTIONS') && row.mode !== 'CREDIT_SPREAD'
+      && row.option_strike == null && row.spread_type == null
+      && (row.signal === 'BUY' || row.signal === 'SELL');
+  });
+  if (pending.length === 0) return 0;
+  const ids = pending.map(t => parseInt(t.ib_order_id!, 10)).filter(n => Number.isFinite(n));
+  const { data, error } = await getSupabase()
+    .from('ib_fills')
+    .select('order_id, ticker, fill_price, quantity, created_at')
+    .in('order_id', ids)
+    .not('exec_id', 'is', null)
+    .neq('exec_id', '')
+    .not('fill_price', 'is', null);
+  if (error || !data?.length) return 0;
+  let promoted = 0;
+  for (const t of pending) {
+    const since = Date.parse(t.opened_at ?? t.created_at ?? '') - FILL_BEFORE_ROW_GRACE_MS;
+    const execs = (data as Array<{ order_id: number; ticker: string; fill_price: number; quantity: number; created_at: string }>)
+      .filter(f => String(f.order_id) === t.ib_order_id && f.ticker?.toUpperCase() === t.ticker.toUpperCase()
+        && (!Number.isFinite(since) || Date.parse(f.created_at) >= since));
+    const qty = execs.reduce((s, f) => s + Math.abs(f.quantity), 0);
+    if (qty <= 0) continue;
+    const vwap = execs.reduce((s, f) => s + f.fill_price * Math.abs(f.quantity), 0) / qty;
+    const filledQty = Math.min(t.quantity ?? qty, Math.floor(qty));
+    await updatePaperTrade(t.id, {
+      status: 'FILLED', fill_price: Math.round(vwap * 10000) / 10000, quantity: filledQty,
+      filled_at: execs.map(f => f.created_at).sort()[0],
+    }, acct);
+    promoted++;
+    console.warn(`[StockRecon] ${t.ticker}: entry #${t.ib_order_id} filled ${filledQty} @ $${vwap.toFixed(2)} but the row was still SUBMITTED — promoted to FILLED`);
+    await persistEvent(t.ticker, 'warning',
+      `${t.ticker} entry order #${t.ib_order_id} filled ${filledQty} @ $${vwap.toFixed(2)} before its trade record was saved — record promoted to FILLED`,
+      { action: 'RECONCILIATION', source: 'system', metadata: { reconcile_type: 'entry_fill_before_row', orderId: t.ib_order_id, filledQty, vwap } });
+  }
+  return promoted;
+}
+
 export async function reconcileStockQuantities(opts: { allowOrders: boolean } = { allowOrders: true }): Promise<void> {
   if (!isConnected()) return;
-  const [positions, activeTrades, wheel] = await Promise.all([
+  let [positions, activeTrades, wheel] = await Promise.all([
     requestPositions(), getActiveTrades('paper'), getWheelManagedTickers(),
   ]);
+  if (await promoteFilledEntryRows(activeTrades, 'paper') > 0) activeTrades = await getActiveTrades('paper');
   const legs = toStockLegs(activeTrades);
   const { untracked, mismatched } = reconcileStockPositions(legs, positions, wheel);
 
