@@ -109,6 +109,14 @@ Do not reorder these. Do not skip any. Each layer is a safety net for the one ab
 - **Partial sells reduce the parent row's quantity** (profit-take trims, loss cuts) and resize
   bracket children before selling, so rows always sum to what IB holds.
 
+## 7. Wheel: Quality vs Off-List (owner decision, Dec 11 2026)
+
+- **Quality-list (`WHEEL_PUT_UNIVERSE`) puts are never bought back at a loss.** A losing one is
+  rolled for a credit or held into assignment (`rollOrHoldForAssignment`). Do not re-add stop,
+  21-DTE deep-loser or ≤3-DTE buy-backs for these names without asking.
+- **Wheel shares are never sold at market.** Quality shares get calls at or above IB cost basis
+  only; off-list shares >15% below cost exit through a 25-delta call.
+
 ## How to Use This File
 
 **Before making ANY change to the auto-trader:**

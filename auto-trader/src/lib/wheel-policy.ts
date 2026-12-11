@@ -43,9 +43,9 @@ export const WHEEL_MAX_EXPOSURE_PCT = 0.30;
 export const WHEEL_MAX_PER_NAME_PCT = 0.05;
 export const WHEEL_MAX_PER_NAME_PCT_INDEX_ETF = 0.10;
 
-/** Assigned shares more than this far below cost basis leave the "calls ≥ basis" rule. */
+/** Off-list assigned shares more than this far below cost basis leave the "calls ≥ basis" rule. */
 export const WHEEL_UNDERWATER_PCT = 0.15;
-/** Call delta used for quality names that are deep underwater (basis ignored). */
+/** Exit-call delta for off-list shares that are deep underwater (basis ignored). */
 export const WHEEL_REPAIR_CALL_DELTA = 0.25;
 
 export function perNameCap(ticker: string, accountValue: number): number {
