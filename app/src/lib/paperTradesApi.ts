@@ -247,13 +247,14 @@ export async function getTodayTrades(accountView: AccountView = 'paper'): Promis
         `closed_at.gte.${todayISO},` +
         `and(status.in.(FILLED,PARTIAL),mode.in.(DAY_TRADE,DAY_PENNY),filled_at.gte.${lookbackISO})`
       )
-      // Exclude stale_eod_close (historical cleanups of old positions — IB settled them long
-      // ago; they don't appear in IB's today realized P&L and cause a calc/IB mismatch).
+      // Exclude stale_eod_close rows with no IB close order — estimated write-offs that
+      // aren't in IB's today realized P&L. A stale close that IB executed this morning
+      // (has ib_close_order_id) IS today's realized P&L (Dec 14 CRM/QQQ covers).
       // Each filter uses OR IS NULL — plain .neq() drops NULL close_reason rows too
       // because SQL NULL != x evaluates to UNKNOWN, not TRUE.
       // NOTE: ib_reconciliation_cover with real P&L IS included (Jul 20 orphan covers).
       // Zero-P&L cover rows (options exercise attribution) are filtered client-side below.
-      .or('close_reason.neq.stale_eod_close,close_reason.is.null')
+      .or('close_reason.neq.stale_eod_close,close_reason.is.null,ib_close_order_id.not.is.null')
       .order('opened_at', { ascending: false });
 
     if (error) return [];
