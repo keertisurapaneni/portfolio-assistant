@@ -284,16 +284,21 @@ export async function getOptionsMaxAllocation(): Promise<number | null> {
 
 // ── Closed / History ─────────────────────────────────────
 
+/** Closed rows: IB's realized P&L when the fill trigger recorded it, else our formula. */
+function preferIbPnl<T extends { pnl: number | null; ib_pnl?: number | null }>(rows: T[]): T[] {
+  return rows.map(r => (r.ib_pnl != null ? { ...r, pnl: r.ib_pnl } : r));
+}
+
 export async function getClosedOptionsPositions(limit = 50): Promise<OpenOptionsPosition[]> {
   const { data, error } = await supabase
     .from('paper_trades')
-    .select('id, ticker, mode, option_strike, option_expiry, option_premium, option_contracts, option_capital_req, option_prob_profit, option_iv_rank, option_annual_yield, option_net_price, option_delta, option_assigned, status, close_reason, fill_price, close_price, pnl, opened_at, closed_at, notes, scanner_reason, ib_order_id')
+    .select('id, ticker, mode, option_strike, option_expiry, option_premium, option_contracts, option_capital_req, option_prob_profit, option_iv_rank, option_annual_yield, option_net_price, option_delta, option_assigned, status, close_reason, fill_price, close_price, pnl, opened_at, closed_at, notes, scanner_reason, ib_order_id, ib_pnl')
     .in('mode', ['OPTIONS_PUT', 'OPTIONS_CALL'])
     .in('status', [...CLOSED_STATUSES])
     .order('closed_at', { ascending: false })
     .limit(limit);
   if (error) throw error;
-  return (data ?? []) as OpenOptionsPosition[];
+  return preferIbPnl((data ?? []) as (OpenOptionsPosition & { ib_pnl: number | null })[]);
 }
 
 // ── Assigned Shares (wheel) ───────────────────────────────
@@ -376,7 +381,7 @@ export async function getOptionsMonthlyStats(): Promise<OptionsMonthlyStats> {
   const [{ data: closed }, { data: open }, { data: scalps }] = await Promise.all([
     supabase
       .from('paper_trades')
-      .select('pnl, option_capital_req, close_reason')
+      .select('pnl, ib_pnl, option_capital_req, close_reason')
       .in('mode', ['OPTIONS_PUT', 'OPTIONS_CALL'])
       .in('status', [...CLOSED_STATUSES])
       .gte('closed_at', monthStart.toISOString()),
@@ -387,14 +392,14 @@ export async function getOptionsMonthlyStats(): Promise<OptionsMonthlyStats> {
       .in('status', ['FILLED', 'PARTIAL']),
     supabase
       .from('paper_trades')
-      .select('pnl')
+      .select('pnl, ib_pnl')
       .eq('mode', 'OPTIONS_SCALP')
       .in('status', [...CLOSED_STATUSES])
       .gte('closed_at', monthStart.toISOString()),
   ]);
 
   // Only count trades with meaningful P&L (> $1) — excludes spurious $0 closes
-  const trades = (closed ?? []).filter((t: { pnl: number | null }) => Math.abs(t.pnl ?? 0) > 1);
+  const trades = preferIbPnl((closed ?? []) as { pnl: number | null; ib_pnl: number | null; option_capital_req: number | null; close_reason: string | null }[]).filter((t: { pnl: number | null }) => Math.abs(t.pnl ?? 0) > 1);
   const wins = trades.filter((t: { pnl: number | null }) => (t.pnl ?? 0) > 0);
   const losses = trades.filter((t: { pnl: number | null }) => (t.pnl ?? 0) < 0);
   const expiredWorthless = (closed ?? []).filter((t: { close_reason: string | null }) => t.close_reason === 'expired_worthless').length;
@@ -408,7 +413,7 @@ export async function getOptionsMonthlyStats(): Promise<OptionsMonthlyStats> {
     return sum + (t.option_premium ?? 0) * (t.option_contracts ?? 1) * 100;
   }, 0);
 
-  const scalpTrades = (scalps ?? []).filter((t: { pnl: number | null }) => Math.abs(t.pnl ?? 0) > 1);
+  const scalpTrades = preferIbPnl((scalps ?? []) as { pnl: number | null; ib_pnl: number | null }[]).filter((t: { pnl: number | null }) => Math.abs(t.pnl ?? 0) > 1);
   const scalpPnl = scalpTrades.reduce((s: number, t: { pnl: number | null }) => s + (t.pnl ?? 0), 0);
 
   return {
@@ -511,7 +516,7 @@ export async function getOpenScalpTrades(): Promise<ScalpTrade[]> {
 export async function getClosedScalpTrades(limit = 40): Promise<ScalpTrade[]> {
   const { data, error } = await supabase
     .from('paper_trades')
-    .select(SCALP_SELECT)
+    .select(`${SCALP_SELECT}, ib_pnl`)
     .eq('mode', 'OPTIONS_SCALP')
     .in('status', [...CLOSED_STATUSES])
     // Exclude exercise-cover mechanics records (pnl=0 cover buys from reconcileIBShorts).
@@ -520,7 +525,7 @@ export async function getClosedScalpTrades(limit = 40): Promise<ScalpTrade[]> {
     .order('closed_at', { ascending: false })
     .limit(limit);
   if (error) throw error;
-  return (data ?? []) as ScalpTrade[];
+  return preferIbPnl((data ?? []) as (ScalpTrade & { ib_pnl: number | null })[]);
 }
 
 // ── Activity Log ─────────────────────────────────────────
