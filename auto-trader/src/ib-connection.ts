@@ -16,7 +16,7 @@ export { LocationCode } from '@stoqey/ib';
 import { insertIbFill, updateIbFillCommission, getTodayFillPrices, getFillPriceByOrderId, getOpenOrderIdToSymbol, saveConfigPartial, createAutoTradeEvent } from './lib/supabase.js';
 import type { AccountType } from '../../shared/trade-types.js';
 import { planVertical } from './lib/vertical-geometry.js';
-import { isRegularSessionOpen, isMarketHoliday } from './lib/market-calendar.js';
+import { isRegularSessionOpen, isMarketHoliday, getEtDateKey } from './lib/market-calendar.js';
 
 // ── Constants ────────────────────────────────────────────
 
@@ -221,6 +221,7 @@ export class IBConnection {
   private _dailyPnL: number | null = null;
   private _unrealizedPnL: number | null = null;
   private _realizedPnL: number | null = null;
+  private _pnlEtDate: string | null = null;
 
   private _orderFillPrices = new Map<number, number>();
   private _pendingReqCallbacks = new Map<number, (code: number, msg: string) => void>();
@@ -324,7 +325,17 @@ export class IBConnection {
   }
 
   getDailyPnL(): AccountPnL {
+    // A value last pushed on a prior ET day is that day's P&L, not today's.
+    if (this._pnlEtDate !== getEtDateKey()) return { dailyPnL: null, unrealizedPnL: null, realizedPnL: null };
     return { dailyPnL: this._dailyPnL, unrealizedPnL: this._unrealizedPnL, realizedPnL: this._realizedPnL };
+  }
+
+  private _clearPnl(): void {
+    this._pnlSubscribed = false;
+    this._dailyPnL = null;
+    this._unrealizedPnL = null;
+    this._realizedPnL = null;
+    this._pnlEtDate = null;
   }
 
   getOrderFillPrice(orderId: number): number | undefined {
@@ -460,6 +471,9 @@ export class IBConnection {
       // show "connected" before they're fully ready to ack bracket orders.
       this._readyForOrdersAt = Date.now() + 60_000;
       this.reconnectAttempts = 0;
+      // A reqPnL subscription dies with the old socket; without this the reconnect skipped
+      // reqPnL and kept serving the previous day's numbers (Dec 18: IB "−$1,956" = Dec 17).
+      this._clearPnl();
       ib.reqManagedAccts();
       ib.reqIds();
       // Switch to delayed market data (type 3) BEFORE notifying the scheduler so
@@ -495,6 +509,7 @@ export class IBConnection {
     ib.on(EventName.disconnected, () => {
       console.log(`${this.tag} Disconnected from IB Gateway`);
       this._connected = false;
+      this._clearPnl();
       this.connectionListeners.forEach(fn => fn(false));
 
       if (this.label === 'live') {
@@ -602,6 +617,7 @@ export class IBConnection {
       this._dailyPnL = dailyPnL;
       this._unrealizedPnL = unrealizedPnL ?? null;
       this._realizedPnL = realizedPnL ?? null;
+      this._pnlEtDate = getEtDateKey();
     });
 
     ib.on(EventName.orderStatus, (
@@ -1600,10 +1616,7 @@ export class IBConnection {
       try { this.ib.disconnect(); } catch { /* ignore */ }
       this.ib = null;
     }
-    this._dailyPnL = null;
-    this._unrealizedPnL = null;
-    this._realizedPnL = null;
-    this._pnlSubscribed = false;
+    this._clearPnl();
     this._connected = false;
   }
 }
