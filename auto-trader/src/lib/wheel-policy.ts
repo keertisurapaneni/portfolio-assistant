@@ -98,6 +98,15 @@ export const WHEEL_MAX_PER_NAME_PCT_INDEX_ETF = 0.10;
 
 /** Off-list assigned shares more than this far below cost basis leave the "calls ≥ basis" rule. */
 export const WHEEL_UNDERWATER_PCT = 0.15;
+
+/**
+ * A covered call struck at or above the shares' cost is never bought back at a loss: being
+ * called away books premium + (strike − basis) ≥ 0, so it is rolled up for a credit or held
+ * into assignment (owner decision, Dec 18 2026). Unknown basis keeps the buy-back stop.
+ */
+export function acceptsCallAway(strike: number, shareBasis: number | null): boolean {
+  return shareBasis != null && shareBasis > 0 && strike >= shareBasis;
+}
 /** Exit-call delta for off-list shares that are deep underwater (basis ignored). */
 export const WHEEL_REPAIR_CALL_DELTA = 0.25;
 
