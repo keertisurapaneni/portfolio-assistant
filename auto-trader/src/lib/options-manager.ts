@@ -28,7 +28,7 @@ import {
   isWheelQualityTicker, WHEEL_UNDERWATER_PCT, WHEEL_REPAIR_CALL_DELTA,
   etDaysUntil, canSettleExpiry, isPendingBtcStale, ibHoldingsFor, coveredCallCapacity,
   isPutAssignmentConfirmed, settleShortOption, calledAwayPnl, settledPutPremium,
-  shouldCloseWinnerAt21, type IbTickerHoldings,
+  shouldCloseWinnerAt21, acceptsCallAway, type IbTickerHoldings,
 } from './wheel-policy.js';
 
 /** scanner_reason for synthetic BUY share lots created on put assignment */
@@ -1356,7 +1356,9 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
     // Pending BTC: same rule as puts — the stop (Check D) replaces it, otherwise it is
     // cancelled after 30 min so the checks below re-run; expiry day keeps the working order.
     const callStopMultiplier = 2.0;
-    const callStopFires = currentCallPremium > premiumCollected * callStopMultiplier && stockPrice > pos.option_strike;
+    const shareBasis = positiveNumber(metaOf(pos).share_basis);
+    const callAwayAccepted = acceptsCallAway(pos.option_strike, shareBasis);
+    const callStopFires = !callAwayAccepted && currentCallPremium > premiumCollected * callStopMultiplier && stockPrice > pos.option_strike;
     if (pos.ib_close_order_id) {
       const stale = dte > 0 && isPendingBtcStale(metaOf(pos).btc_placed_at as string | undefined);
       if (!callStopFires && !stale) continue;
@@ -1491,6 +1493,16 @@ export async function runOptionsManageCycle(): Promise<ManageCycleResult> {
           `↩️ ${pos.ticker} $${pos.option_strike} covered call rolled UP — ${rollResult.logLine.split(': ')[1]}`,
           { action: 'rolled', source: 'options', metadata: { reason: 'call_roll_' + rollResult.reason, dte, stockPrice } }
         );
+      } else if (callAwayAccepted && shareBasis) {
+        const today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+        if (_assignmentHoldNotedDay.get(pos.id) !== today) {
+          _assignmentHoldNotedDay.set(pos.id, today);
+          const calledAway = calledAwayPnl(premiumCollected, pos.option_strike, shareBasis, contracts);
+          persistEvent(pos.ticker, 'info',
+            `${pos.ticker} $${pos.option_strike}C is in the money (stock $${stockPrice.toFixed(2)}, ${dte}d left) and no credit roll up is available (${rollResult.reason}) — strike is above cost $${shareBasis.toFixed(2)}, holding; if called away the position books ${calledAway < 0 ? '-' : '+'}$${Math.abs(calledAway).toFixed(0)}`,
+            { action: 'holding', source: 'options', metadata: { reason: 'hold_for_call_away', rollDeclineReason: rollResult.reason, stockPrice, strike: pos.option_strike, shareBasis, calledAwayPnl: calledAway, dte } }
+          );
+        }
       } else {
         result.rollAlerts.push(pos.ticker);
         persistEvent(pos.ticker, 'warning',

@@ -9,6 +9,7 @@ import {
   shouldCloseWinnerAt21, bearModeContracts, liquiditySpreadPct, isOrderTimeoutError,
   nextEarningsYmd, addDaysYmd, type IbTickerHoldings,
   isDemotedByReviews, isWheelQualityTicker, setDemotedQualityTickers, wheelSectorFor, sectorRoom,
+  acceptsCallAway,
 } from '../wheel-policy.js';
 import { isPastOpeningWindow } from '../options-scanner.js';
 
@@ -214,6 +215,14 @@ test('S: sector cap blocks new semis puts at the Dec 11 exposure', () => {
   assert.equal(wheelSectorFor('SMH', null), 'Semiconductors', 'SMH counts as semis');
   assert.equal(sectorRoom(wheelSectorFor('SPY', null), exp, 1_000_000), Infinity, 'broad index ETFs exempt');
   assert.equal(wheelSectorFor('XYZ', 'Unknown'), null, 'unknown sector exempt');
+});
+
+// ── T: covered calls at/above cost are never stopped out (AMD $495C vs basis $464.06, Dec 17) ──
+test('T: a call struck at or above share cost accepts being called away', () => {
+  assert.equal(acceptsCallAway(495, 464.06), true, 'AMD: assignment books ≈ +$4.7k');
+  assert.equal(acceptsCallAway(141.47, 141.47), true, 'at cost');
+  assert.equal(acceptsCallAway(45, 58.2), false, 'below cost: the buy-back stop still applies');
+  assert.equal(acceptsCallAway(495, null), false, 'unknown basis keeps the stop');
 });
 
 console.log(`\nwheel.test.ts: ${passed} passed`);

@@ -92,3 +92,13 @@ make sense while the business case holds; correlated names are one exposure).
 - Unfilled put limit orders have no stale-cancel (calls do). A resting put fills exactly when the
   stock falls through it — candidate follow-up.
 - QQQ/SPY long-dated put trial was not approved.
+
+## Dec 18 — covered calls above cost are never stopped out
+
+Owner decision: when a covered call goes deep in the money and its strike is at or above the
+shares' cost basis, the bot rolls it up and out for a credit if the chain allows, otherwise it
+holds and lets the shares be called away (posting one "holding" note per day). The 2× buy-back
+stop now applies only to calls struck below cost (off-list exit calls) or with unknown basis.
+
+Trigger: AMD $495C (basis $464.06) was bought back Dec 17 at $43.05 for −$2,662; assignment would
+have booked ≈ +$4,739. Helper: `acceptsCallAway()` in `wheel-policy.ts` (test T).
